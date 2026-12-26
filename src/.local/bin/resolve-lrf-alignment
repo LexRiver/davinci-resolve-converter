@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Locate a single missing master frame in a constant-rate, half-rate LRF."""
+
+import subprocess
+import sys
+from fractions import Fraction
+
+PIXELS = 160 * 90
+WINDOW = 12
+
+
+def pictures(path, start, count):
+    # Round down to avoid seeking just past a presentation timestamp.
+    micros = int(start * 1_000_000)
+    data = subprocess.check_output([
+        'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-ss', f'{micros}us',
+        '-i', path, '-map', '0:v:0', '-vf', 'scale=160:90:flags=area,format=gray',
+        '-fps_mode', 'passthrough', '-frames:v', str(count), '-f', 'rawvideo', '-',
+    ])
+    if len(data) != count * PIXELS:
+        raise ValueError('Incomplete alignment sample')
+    return [data[i:i + PIXELS] for i in range(0, len(data), PIXELS)]
+
+
+def alignment(master, lrf, rate, frames):
+    count = (frames - 1) // 2
+    if count < 3 * (WINDOW + 2):
+        return None
+    votes = []
+    for index in (0, count // 2, count - WINDOW - 2):
+        start = Fraction(2 * index, 1) / rate
+        high = pictures(master, start, 2 * WINDOW + 3)
+        low = pictures(lrf, start, WINDOW + 1)
+        # Only 0 (pad end) and 1 (pad start) are valid. Test the neighboring
+        # offsets too so a larger shift cannot win by default at the boundary.
+        scores = []
+        for offset in (-1, 0, 1, 2):
+            error = sum((a - b) ** 2 for i in range(1, WINDOW + 1)
+                        for a, b in zip(low[i], high[2 * i + offset]))
+            scores.append((error / (PIXELS * WINDOW), offset))
+        (best, shift), (second, _) = sorted(scores)[:2]
+        if best > 8 ** 2:
+            return None
+        # Low-motion windows may be inconclusive. Require a 15% margin on
+        # squared error in at least two windows and no contradictory votes.
+        if best < 0.85 * second:
+            votes.append(shift)
+    if len(votes) >= 2 and len(set(votes)) == 1 and votes[0] in (0, 1):
+        return 'start' if votes[0] else 'stop'
+    return None
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 5:
+        sys.exit('Usage: resolve-lrf-alignment MASTER LRF MASTER_RATE MASTER_FRAMES')
+    try:
+        side = alignment(sys.argv[1], sys.argv[2], Fraction(sys.argv[3]), int(sys.argv[4]))
+    except (subprocess.CalledProcessError, ValueError, ZeroDivisionError):
+        sys.exit(1)
+    if not side:
+        sys.exit(1)
+    print(side)

@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+
+set -u
+set -o pipefail
+
+
+status=0
+tmpdir=""
+
+cleanup() {
+    if [[ -n "$tmpdir" && -d "$tmpdir" ]]; then
+        rm -rf -- "$tmpdir"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ ${1:-} == -- ]]; then shift; fi
+
+notify() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send "$1" "$2" || true
+    fi
+}
+
+
+stream_duration() {
+    ffprobe -v error \
+        -select_streams "$2" \
+        -show_entries stream=duration \
+        -of default=noprint_wrappers=1:nokey=1 \
+        "$1"
+}
+
+compare_duration() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)?$/)
+            exit 1
+        diff = a - b
+        if (diff < 0) diff = -diff
+        exit (diff > 0.05)
+    }'
+}
+
+verify_export() {
+    local src="$1"
+    local dst="$2"
+    local d1 d2 v_codec
+
+    # 1. Confirm valid H.264 video stream exists
+    v_codec=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=codec_name \
+        -of default=noprint_wrappers=1:nokey=1 "$dst") || return 1
+
+    if [[ "$v_codec" != "h264" ]]; then
+        echo "ERROR: Invalid output video codec ($v_codec)."
+        return 1
+    fi
+
+    # 2. Verify video duration matches within 0.05s
+    d1=$(stream_duration "$src" v:0) || return 1
+    d2=$(stream_duration "$dst" v:0) || return 1
+
+    if ! compare_duration "$d1" "$d2"; then
+        echo "ERROR: Video duration mismatch ($d1 vs $d2)."
+        return 1
+    fi
+
+    # 3. Verify output file decodes cleanly without corruption
+    if ! ffmpeg -nostdin -v error -xerror -i "$dst" -f null -; then
+        echo "ERROR: Output stream decode check failed."
+        return 1
+    fi
+
+    return 0
+}
+
+for cmd in ffmpeg ffprobe realpath awk mktemp; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        notify "Missing dependency" "Required command not found: $cmd"
+        exit 1
+    fi
+done
+
+for input in "$@"; do
+    if [[ ! -f "$input" || -L "$input" ]]; then
+        status=1
+        continue
+    fi
+
+    input=$(realpath -- "$input") || { status=1; continue; }
+
+    if [[ "${input,,}" != *.mov ]]; then
+        continue
+    fi
+
+    output="${input%.*}.mp4"
+
+    if [[ -e "$output" || -L "$output" ]]; then
+        notify "Conversion skipped" "$(basename "$output") already exists"
+        continue
+    fi
+
+    tmpdir=$(mktemp -d -- "$(dirname "$input")/.mp4-export.XXXXXXXX") || {
+        status=1
+        continue
+    }
+
+    temporary="$tmpdir/output.mp4"
+
+    notify "FFmpeg Export" "Converting $(basename "$input") to MP4..."
+
+    if ! ffmpeg -nostdin -hide_banner -loglevel error -xerror -n \
+        -i "$input" \
+        -map 0:v:0 \
+        -map '0:a?' \
+        -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p \
+        -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
+        -movflags +faststart \
+        -c:a aac -b:a 320k \
+        "$temporary"; then
+
+        notify "Conversion failed" "$(basename "$input") — original preserved"
+        cleanup
+        tmpdir=""
+        status=1
+        continue
+    fi
+
+    if [[ ! -s "$temporary" ]] || ! verify_export "$input" "$temporary"; then
+        notify "Verification failed" "$(basename "$input") — original preserved"
+        cleanup
+        tmpdir=""
+        status=1
+        continue
+    fi
+
+    if ! mv -n -- "$temporary" "$output" || [[ -e "$temporary" ]]; then
+        notify "Save failed" "Could not finalize $(basename "$output")"
+        cleanup
+        tmpdir=""
+        status=1
+        continue
+    fi
+
+    cleanup
+    tmpdir=""
+
+    notify "MP4 Verified" "$(basename "$output")"
+done
+
+exit "$status"

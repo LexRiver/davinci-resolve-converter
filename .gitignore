@@ -1,0 +1,21 @@
+# Local camera recordings and manual proxy tests are not public fixtures.
+/sample/
+/proxy-tests/
+[Pp]roxy/
+*.[Mm][Pp]4
+*.[Mm][Oo][Vv]
+*.[Ll][Rr][Ff]
+*.[Mm]4[Vv]
+*.[Mm][Kk][Vv]
+*.[Aa][Aa][Cc]
+*.[Ww][Aa][Vv]
+
+# Interrupted conversions and local development files
+.resolve-convert.*/
+.resolve-proxy.*/
+.mp4-export.*/
+__pycache__/
+*.pyc
+*.log
+*~
+.env

@@ -1,0 +1,608 @@
+#!/usr/bin/env bash
+
+set -u
+set -o pipefail
+
+proxy_mode=""
+verification=sample
+progress=false
+status=0
+tmpdir=""
+
+# Clean up unfinished conversions
+cleanup() {
+    if [[ -n "$tmpdir" && -d "$tmpdir" ]]; then
+        rm -rf -- "$tmpdir"
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+usage() {
+    cat <<'EOF'
+Usage:
+  resolve-convert [OPTIONS] <file> [...]
+
+Options:
+  --auto-proxy      Convert MP4 and prefer LRF video, falling back to the master.
+  --master-proxy    Convert MP4 and encode H.264 directly from the master.
+  --progress        Show Zenity progress if a graphical desktop is available.
+  --proxy-only      Encode a ProRes proxy from MOV.
+  --full-verify     Hash all copied video and decoded audio instead of sampling video.
+  -h, --help
+      Show this help.
+EOF
+}
+
+original_args=("$@")
+# Parse options
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --progress)
+            progress=true
+            shift
+            ;;
+        --auto-proxy|--master-proxy|--proxy-only)
+            if [[ -n "$proxy_mode" ]]; then usage; exit 1; fi
+            proxy_mode=$1
+            shift
+            ;;
+        --full-verify)
+            verification=full
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "Unknown option: $1"
+            exit 1
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+report_failure() {
+    status=1
+    last_error="$label — $1"
+    echo "ERROR: ${input##*/} — $1" >&2
+    stage "$1"
+}
+
+audio_layout() {
+    ffprobe -v error \
+        -select_streams a \
+        -show_entries stream=channels,sample_rate \
+        -of csv=p=0 \
+        "$1"
+}
+
+stream_duration() {
+    ffprobe -v error \
+        -select_streams "$2" \
+        -show_entries stream=duration \
+        -of default=noprint_wrappers=1:nokey=1 \
+        "$1"
+}
+
+compare_duration() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^[0-9]+(\.[0-9]+)?$/ ||
+            b !~ /^[0-9]+(\.[0-9]+)?$/)
+            exit 1
+
+        diff = a - b
+        if (diff < 0) diff = -diff
+
+        exit (diff > 0.05)
+    }'
+}
+
+# Probe all tracks together; ignore thumbnails, timecode and other data streams.
+conversion_metadata() {
+    ffprobe -v error -of compact=p=0 \
+        -show_entries stream=codec_type,codec_name,width,height,avg_frame_rate,nb_frames,duration,channels,sample_rate \
+        "$1" | awk -F'|' -v output="$2" '
+        {
+            delete f
+            for (i=1; i<=NF; i++) {
+                split($i, pair, "=")
+                f[pair[1]]=pair[2]
+            }
+            if (f["codec_type"] == "video" && !video) {
+                video=f["duration"] " " f["codec_name"] " " f["width"] " " f["height"] " " f["avg_frame_rate"] " " f["nb_frames"]
+            } else if (f["codec_type"] == "audio") {
+                if (output && f["codec_name"] != "pcm_s24le") exit 1
+                audio[++n]=f["duration"] " " f["channels"] " " f["sample_rate"]
+            }
+        }
+        END {
+            if (!video) exit 1
+            print video
+            for (i=1; i<=n; i++) print audio[i]
+        }'
+}
+
+packet_hashes() {
+    ffprobe -v error -select_streams v:0 -read_intervals "$2" \
+        -show_packets -show_data_hash sha256 -show_entries packet=data_hash \
+        -of default=nw=1:nk=1 "$1"
+}
+
+video_samples() {
+    local file=$1 intervals=$2 count=$3 end=$4
+    packet_hashes "$file" "$intervals" | awk -v n="$count" '
+        /^SHA256:/ { print; seen++ }
+        END { if (seen != n-1) exit 1 }' || return 1
+    # A seek lands on a keyframe. Read the final group separately to EOF and
+    # compare only its last packet, not the keyframe used to reach it.
+    packet_hashes "$file" "$end%" | awk '
+        /^SHA256:/ { last=$0 }
+        END { if (!last) exit 1; print last }'
+}
+
+stream_hashes() {
+    # One pass per file, regardless of the number of audio tracks.
+    ffmpeg -nostdin -v error -xerror -i "$1" -map 0:v:0 -map '0:a?' \
+        -c:v copy -c:a pcm_s24le -f streamhash -hash sha256 -
+}
+
+verify_conversion() {
+    local src=$1 dst=$2 original converted intervals h1 h2 i
+    local bytes count=16 duration end
+    local -a before after
+    original=$(conversion_metadata "$src" 0) || return 1
+    converted=$(conversion_metadata "$dst" 1) || return 1
+    mapfile -t before <<< "$original"
+    mapfile -t after <<< "$converted"
+    [[ ${#before[@]} == ${#after[@]} ]] || return 1
+    for i in "${!before[@]}"; do
+        if [[ ${before[i]#* } != "${after[i]#* }" ]] ||
+           ! compare_duration "${before[i]%% *}" "${after[i]%% *}"; then
+            echo "Stream metadata mismatch: ${before[i]} vs ${after[i]}" >&2
+            return 1
+        fi
+    done
+
+    if [[ $verification == sample ]]; then
+        bytes=$(stat -c %s -- "$src") || return 1
+        if (( bytes > 1000000000 )); then count=32; fi
+        duration=${before[0]%% *}
+        intervals=$(LC_ALL=C awk -v d="$duration" -v n="$count" 'BEGIN {
+            printf "%%+#1"
+            for (i=1; i<n-1; i++) printf ",%.6f%%+#1", d*i/(n-1)
+        }') || return 1
+        end=$(LC_ALL=C awk -v d="$duration" 'BEGIN { printf "%.6f", (d>1 ? d-1 : 0) }') || return 1
+        h1=$(video_samples "$src" "$intervals" "$count" "$end") || return 1
+        h2=$(video_samples "$dst" "$intervals" "$count" "$end") || return 1
+        if [[ $h1 != "$h2" ]]; then
+            echo 'Sampled video packet mismatch.' >&2
+            return 1
+        fi
+        echo "Verified stream metadata and $count video samples."
+        return 0
+    fi
+    echo 'Verifying full video and audio hashes...'
+    h1=$(stream_hashes "$src") || return 1
+    h2=$(stream_hashes "$dst") || return 1
+    [[ -n $h1 && $h1 == "$h2" ]]
+}
+
+video_identity() {
+    ffprobe -v error -select_streams v:0 \
+        -show_entries stream=avg_frame_rate,nb_frames:stream_tags=timecode \
+        -of default=nw=1 "$1"
+}
+
+verify_proxy() {
+    local master=$1 proxy=$2 original candidate d1 d2
+    original=$(video_identity "$master") || return 1
+    candidate=$(video_identity "$proxy") || return 1
+    if [[ -z "$original" || "$original" != "$candidate" ]]; then
+        echo "Proxy frame rate, frame count or timecode mismatch" >&2
+        return 1
+    fi
+    d1=$(stream_duration "$master" v:0) || return 1
+    d2=$(stream_duration "$proxy" v:0) || return 1
+    compare_duration "$d1" "$d2" || return 1
+    original=$(audio_layout "$master") || return 1
+    candidate=$(audio_layout "$proxy") || return 1
+    [[ "$original" == "$candidate" ]]
+}
+
+camera_metadata() {
+    ffprobe -v error -select_streams v:0 -of default=nw=1 \
+        -show_entries stream=codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,start_time,duration:stream_tags=timecode:stream_side_data=rotation "$1"
+}
+
+lrf_mode() {
+    local master candidate
+    master=$(camera_metadata "$1") || return 1
+    candidate=$(camera_metadata "$2") || return 1
+    # Compare the camera timelines before reading any video packets for the remux.
+    awk -F= '
+        /^---$/ { second=1; next }
+        second { p[$1]=$2; next }
+        { m[$1]=$2 }
+        END {
+            if (p["codec_name"] !~ /^(h264|hevc)$/ ||
+                p["avg_frame_rate"] !~ /^[1-9][0-9]*\/[1-9][0-9]*$/ ||
+                p["nb_frames"] !~ /^[1-9][0-9]*$/ || m["nb_frames"] !~ /^[1-9][0-9]*$/ ||
+                p["start_time"] != m["start_time"] || p["rotation"] != m["rotation"] ||
+                p["width"] * m["height"] != m["width"] * p["height"]) exit 1
+            tc=m["TAG:timecode"]; other=p["TAG:timecode"]
+            check_alignment=(2*p["nb_frames"]+1 == m["nb_frames"])
+            if (tc && other && tc != other) {
+                # A small label discrepancy is only a reason to inspect pictures,
+                # never enough by itself to infer the offset.
+                diff=substr(other,10)-substr(tc,10)
+                if (!check_alignment || length(tc)!=11 || length(other)!=11 ||
+                    substr(tc,1,9)!=substr(other,1,9) || diff < -2 || diff > 2) {
+                    print "LRF timecode differs"; exit 1
+                }
+            }
+            if (p["nb_frames"] == m["nb_frames"] && p["duration"] == m["duration"] &&
+                p["avg_frame_rate"] == m["avg_frame_rate"]) { print "copy"; exit }
+
+            if (m["r_frame_rate"] !~ /^[1-9][0-9]*\/[1-9][0-9]*$/ ||
+                p["r_frame_rate"] !~ /^[1-9][0-9]*\/[1-9][0-9]*$/) exit 1
+            split(m["r_frame_rate"], high, "/"); split(p["r_frame_rate"], low, "/")
+            ratio=high[1]*low[2]/(low[1]*high[2])
+            if (ratio != 2 && ratio != 4) exit 1
+            # An odd-length master ends partway through the last repeated frame.
+            extra=p["nb_frames"]*ratio-m["nb_frames"]
+            if ((extra<0 && !(check_alignment && ratio==2 && extra == -1)) || extra>=ratio) exit 1
+            delta=p["duration"]-m["duration"]-extra*high[2]/high[1]
+            if (delta < -0.00001 || delta > 0.00001) exit 1
+            fixed=(m["r_frame_rate"]==m["avg_frame_rate"] && p["r_frame_rate"]==p["avg_frame_rate"])
+            if (!fixed && extra) exit 1
+            print ratio, m["r_frame_rate"], m["nb_frames"], fixed, p["width"] "x" p["height"], check_alignment
+        }' <<< "$master"$'\n---\n'"$candidate"
+}
+
+stage() {
+    if [[ $progress == true ]]; then
+        printf '# %s/%s — %s — %s\n0\n' "$file_number" "$file_count" "$label" "$1" >&3
+    fi
+}
+
+run_ffmpeg() {
+    local title=$1 media=$2 duration key value position='' speed='' estimate
+    shift 2
+    local -a cmd=(ffmpeg -nostdin -hide_banner -loglevel error -xerror -n)
+    stage "$title"
+    if [[ $progress != true ]] || ! duration=$(stream_duration "$media" v:0) ||
+       [[ ! $duration =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        "${cmd[@]}" -stats "$@"
+        return
+    fi
+    "${cmd[@]}" -nostats -progress pipe:1 "$@" | while IFS== read -r key value; do
+        case $key in
+            out_time_us) position=$value ;;
+            speed) speed=${value%x} ;;
+            progress)
+                [[ $value == continue && $position =~ ^[0-9]+$ ]] || continue
+                # FFmpeg reports media seconds processed per wall-clock second.
+                estimate=$(LC_ALL=C awk -v d="$duration" -v us="$position" -v rate="$speed" 'BEGIN {
+                    if (d <= 0 || us <= 0 || rate+0 <= 0) exit 1
+                    elapsed=us/1000000
+                    left=(d-elapsed)/rate
+                    seconds=(left > 0 ? int(left)+(left>int(left)) : 0)
+                    percent=int(100*elapsed/d)
+                    printf "%02d:%02d:%02d left in step\n%d", int(seconds/3600), int(seconds/60)%60, seconds%60, (percent<99 ? percent : 99)
+                }') || continue
+                printf '# %s/%s — %s — %s — %s\n' "$file_number" "$file_count" "$label" "$title" "$estimate" >&3
+                ;;
+        esac
+    done || return 1
+    printf '# %s/%s — %s — Verifying %s\n99\n' "$file_number" "$file_count" "$label" "$title" >&3
+}
+
+convert_to_mov() {
+    run_ffmpeg "${3:-Original MP4 → MOV (video copy)}" "$1" \
+        -i "$1" -map 0:v:0 -map '0:a?' -map_metadata 0 -map_chapters 0 \
+        -c:v copy -c:a pcm_s24le "$2"
+}
+
+frame_times() {
+    # Packets can arrive in decode order rather than presentation order.
+    ffprobe -v error -select_streams v:0 -show_entries packet=pts_time \
+        -of default=nw=1:nk=1 "$1" | LC_ALL=C sort -n
+}
+
+duplication_filter() {
+    local master=$1 lrf=$2 ratio=$3 rate=$4 frames=$5 fixed=$6 check_alignment=$7 gaps side pad=''
+    if [[ $fixed == 1 ]]; then
+        if [[ $check_alignment == 1 ]]; then
+            stage 'Checking LRF picture alignment'
+            side=$("$(dirname -- "$0")/resolve-lrf-alignment" "$master" "$lrf" "$rate" "$frames") || return 1
+            [[ $side == start || $side == stop ]] || return 1
+            pad=",tpad=$side=1:${side}_mode=clone"
+            echo "LRF: cloning one frame at $side" >&2
+        fi
+        printf 'fps=%s%s,trim=end_frame=%s' "$rate" "$pad" "$frames"
+        return 0
+    fi
+
+    # DJI recordings can skip clock ticks. A plain fps filter would fill these
+    # holes, shifting frame numbers relative to Resolve's original media.
+    frame_times "$master" > "$tmpdir/master.pts" || return 1
+    frame_times "$lrf" > "$tmpdir/lrf.pts" || return 1
+    gaps=$(LC_ALL=C awk -v num="${rate%/*}" -v den="${rate#*/}" -v ratio="$ratio" '
+        FILENAME == ARGV[1] { low[++count]=$1; next }
+        {
+            if ($1 !~ /^[0-9]+[.][0-9]+$/) exit 1
+            if ((FNR-1)%ratio == 0 && $1 != low[++i]) exit 1
+            t=$1*num/den
+            tick=int(t+0.5)
+            if (t-tick > 0.001 || tick-t > 0.001 || (FNR==1 && tick!=0)) exit 1
+            if (FNR>1 && tick<=prev) exit 1
+            if (FNR>1 && tick>prev+1) {
+                if (++holes>128) exit 1
+                printf "%snot(between(n\\,%d\\,%d))", holes==1 ? ",select=" : "*", prev+1, tick-1
+            }
+            prev=tick
+        }
+        END { if (!count || i!=count || FNR!=count*ratio) exit 1 }
+    ' "$tmpdir/lrf.pts" "$tmpdir/master.pts") || return 1
+    printf 'fps=%s%s' "$rate" "$gaps"
+}
+
+encode_h264() {
+    local master=$1 dst=$2 filter=$3 title=$4 audio=0
+    local -a inputs=() encoder=(-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p)
+    if [[ -n ${5:-} ]]; then
+        if [[ ${6:-} == vaapi ]]; then
+            inputs=(-vaapi_device /dev/dri/renderD128 -hwaccel vaapi -hwaccel_output_format vaapi)
+            encoder=(-c:v h264_vaapi -qp 16 -bf 0)
+        fi
+        inputs+=(-i "$5")
+        audio=1
+    fi
+    run_ffmpeg "$title" "$master" "${inputs[@]}" -i "$master" \
+        -map 0:v:0 -map "$audio:a?" -map_metadata "$audio" -map_metadata:s:v:0 "$audio:s:v:0" \
+        -vf "$filter" -fps_mode passthrough "${encoder[@]}" \
+        -g 30 -c:a copy "$dst" && verify_proxy "$master" "$dst"
+}
+
+make_proxy() (
+    local master=$1 source=$2 dir destination lrf temporary="" method mode filter
+    local ratio rate frames fixed dimensions check_alignment reason='no matching LRF' backend candidate title
+    local -a backends=(cpu)
+    local scale="scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    dir="${master%/*}/Proxy"
+    destination="$dir/${master##*/}"
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        echo "Proxy skipped: $destination already exists"
+        return 0
+    fi
+
+
+    mkdir -p -- "$dir" || return 1
+    tmpdir=$(mktemp -d -- "$dir/.resolve-proxy.XXXXXXXX") || return 1
+    trap cleanup EXIT
+    trap 'exit 130' TERM
+    if [[ $proxy_mode == --auto-proxy ]]; then
+        for lrf in "${source%.*}".[Ll][Rr][Ff]; do
+            [[ -f "$lrf" && ! -L "$lrf" ]] || continue
+            stage 'Checking LRF timing'
+            if ! mode=$(lrf_mode "$master" "$lrf"); then
+                reason=${mode:-incompatible LRF timing or format}
+                break
+            fi
+            reason='LRF conversion or verification failed'
+            if [[ $mode == copy ]] && convert_to_mov "$lrf" "$tmpdir/camera.mov" 'LRF proxy' &&
+               verify_conversion "$lrf" "$tmpdir/camera.mov" &&
+               verify_proxy "$master" "$tmpdir/camera.mov"; then
+                temporary="$tmpdir/camera.mov"
+                method='DJI LRF'
+            elif [[ $mode != copy ]]; then
+                read -r ratio rate frames fixed dimensions check_alignment <<< "$mode"
+                filter=$(duplication_filter "$master" "$lrf" "$ratio" "$rate" "$frames" "$fixed" "$check_alignment") || {
+                    reason='LRF alignment could not be confirmed'; break
+                }
+                if [[ $dimensions == 1280x720 && $fixed == 1 && -w /dev/dri/renderD128 ]]; then
+                    backends=(vaapi cpu)
+                fi
+                for backend in "${backends[@]}"; do
+                    candidate="$tmpdir/$backend.mov"
+                    title="LRF H.264 proxy ×$ratio ($backend)"
+                    if [[ $backend == cpu ]]; then filter+=",$scale"; fi
+                    encode_h264 "$master" "$candidate" "$filter" "$title" "$lrf" "$backend" || continue
+                    if [[ $fixed != 1 ]]; then
+                        frame_times "$candidate" > "$tmpdir/proxy.pts" &&
+                            cmp -s "$tmpdir/master.pts" "$tmpdir/proxy.pts" || continue
+                    fi
+                    temporary=$candidate
+                    method="DJI LRF ×$ratio ($backend)"
+                    break
+                done
+            fi
+            break
+        done
+    fi
+    if [[ $proxy_mode == --proxy-only ]]; then
+        method='ProRes Proxy'
+        temporary="$tmpdir/generated.mov"
+
+        run_ffmpeg "$method" "$master" -i "$master" -map 0:v:0 -map '0:a?' \
+            -vf "$scale" \
+            -c:v prores_ks -profile:v 0 -pix_fmt yuv422p10le -fps_mode passthrough \
+            -c:a pcm_s24le -map_metadata 0 "$temporary" || return 1
+        verify_proxy "$master" "$temporary" || return 1
+    elif [[ -z $temporary ]]; then
+        method='Master H.264 proxy'
+        if [[ $proxy_mode == --auto-proxy ]]; then
+            method+=" ($reason)"
+            echo "$method" >&2
+        fi
+        temporary="$tmpdir/generated.mov"
+        encode_h264 "$master" "$temporary" "$scale" "$method" || return 1
+    fi
+    mv -nT -- "$temporary" "$destination" && [[ ! -e "$temporary" ]] || return 1
+    echo "Proxy ready ($method): $destination"
+
+)
+
+process_proxy() {
+    make_proxy "$1" "$2" && return 0
+    report_failure 'Proxy failed — master preserved'
+}
+
+# Check dependencies
+for cmd in ffmpeg ffprobe realpath awk mktemp stat cmp sort; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Missing command: $cmd"
+        exit 1
+    fi
+done
+
+if [[ $# -eq 0 ]]; then
+    usage
+    exit 1
+fi
+
+if [[ $progress == true && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v zenity >/dev/null; then
+    # Give this batch its own process group, including FFmpeg and verification
+    # pipelines, so cancellation never signals Nautilus or another batch.
+    if [[ ${RESOLVE_SESSION_PID:-} != "$$" ]]; then
+        exec setsid --wait bash -c 'export RESOLVE_SESSION_PID=$$; exec "$@"' \
+            bash "$0" "${original_args[@]}"
+    fi
+    unset RESOLVE_SESSION_PID
+    trap 'exit 130' TERM
+    exec 3> >(
+        ZENITY_CANCEL=1 ZENITY_ESC=1 ZENITY_ERROR=2 zenity --progress \
+            --title='Video Conversion & Proxy Generation' --width=500 --cancel-label='Cancel' --auto-close \
+            --percentage=0 --text='Preparing files…'
+        if [[ $? == 1 ]]; then
+            trap '' TERM
+            kill -TERM -- "-$$"
+        fi
+        # Keep the pipe open while the batch exits, or if the UI failed.
+        cat >/dev/null
+    )
+else
+    progress=false
+fi
+file_count=$#
+file_number=0
+# Process files
+for input in "$@"; do
+    ((file_number+=1))
+    label=${input##*/}
+    label=${label//$'\n'/ }
+    label=${label//&/\&amp;}
+    label=${label//</\&lt;}
+    label=${label//>/\&gt;}
+    stage 'Checking input'
+
+    echo
+    echo "========================================"
+
+    if [[ ! -f "$input" || -L "$input" ]]; then
+        report_failure 'Not a regular input file'
+        continue
+    fi
+
+    input=$(realpath -- "$input") || {
+        report_failure 'Could not resolve input path'
+        continue
+    }
+
+    if [[ "$proxy_mode" == --proxy-only ]]; then
+        if [[ "${input,,}" == *.mov ]]; then process_proxy "$input" "$input"; fi
+        continue
+    fi
+
+    # Only convert MP4 files
+    if [[ "${input,,}" != *.mp4 ]]; then
+        echo "Skipping non-MP4 file: $input"
+        continue
+    fi
+
+    output="${input%.*}.mov"
+
+    if [[ -e "$output" || -L "$output" ]]; then
+        if [[ -z "$proxy_mode" ]]; then
+            echo "Conversion skipped: $output already exists"
+        elif [[ -f "$output" && -f "${output%/*}/Proxy/${output##*/}" ]]; then
+            echo "Master and proxy already exist: $output"
+        elif [[ -f "$output" && ! -L "$output" ]] && verify_conversion "$input" "$output"; then
+            process_proxy "$output" "$input"
+        else
+            report_failure 'Existing master failed verification'
+        fi
+        continue
+    fi
+
+    tmpdir=$(mktemp -d -- \
+        "$(dirname "$input")/.resolve-convert.XXXXXXXX") || {
+        report_failure 'Cannot create temporary directory'
+        continue
+    }
+
+    temporary="$tmpdir/output.mov"
+
+    echo "Input:  $input"
+    echo "Output: $output"
+    echo
+    echo "Converting..."
+
+
+    if ! convert_to_mov "$input" "$temporary"; then
+
+        report_failure 'Conversion failed — original preserved'
+        cleanup
+        tmpdir=""
+        continue
+    fi
+
+    # Verify converted content
+    if [[ ! -s "$temporary" ]] ||
+       ! verify_conversion "$input" "$temporary"; then
+
+        report_failure 'Verification failed — original preserved'
+        cleanup
+        tmpdir=""
+        continue
+    fi
+
+    # Finalize output without overwriting
+    if ! mv -nT -- "$temporary" "$output" ||
+       [[ -e "$temporary" ]]; then
+
+        report_failure 'Could not finalize output'
+        cleanup
+        tmpdir=""
+        continue
+    fi
+
+    cleanup
+    tmpdir=""
+
+    echo "Completed: $output"
+
+    if [[ -n "$proxy_mode" ]]; then
+        process_proxy "$output" "$input"
+    fi
+done
+
+if [[ $progress == true ]]; then
+    if [[ -n ${last_error:-} ]]; then
+        printf '# Last error: %s\n' "$last_error" >&3
+        sleep 3
+    fi
+    printf '100\n' >&3
+    exec 3>&-
+fi
+exit "$status"

@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec "$HOME/.local/bin/resolve-convert" --progress --auto-proxy -- "$@"

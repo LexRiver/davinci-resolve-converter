@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -u
+
+notify() {
+    echo "$1" >&2
+    if command -v notify-send >/dev/null; then
+        notify-send 'Resize JPG' "$1" || true
+    fi
+}
+
+if command -v magick >/dev/null; then
+    tool=magick
+elif command -v convert >/dev/null; then
+    tool=convert
+else
+    notify 'Please install ImageMagick.'
+    exit 1
+fi
+
+pct=${1:-custom}
+if (( $# )); then shift; fi
+if [[ ${1:-} == -- ]]; then shift; fi
+if [[ $pct == custom ]]; then
+    command -v zenity >/dev/null || { notify 'Please install Zenity.'; exit 1; }
+    pct=$(zenity --entry --title='Resize JPG' --text='Resize percentage:' --entry-text=50) || exit 0
+fi
+if [[ ! $pct =~ ^[1-9][0-9]*$ ]]; then
+    notify 'Enter a positive integer percentage.'
+    exit 1
+fi
+
+status=0
+count=0
+for file in "$@"; do
+    [[ -f $file && ${file,,} =~ \.jpe?g$ ]] || continue
+    [[ $file == /* ]] || file="$PWD/$file"
+    output="${file%.*}_${pct}pct.${file##*.}"
+    if [[ -e $output || -L $output ]]; then
+        notify "Skipped existing file: ${output##*/}"
+    elif "$tool" "$file" -resize "$pct%" "$output"; then
+        ((count+=1))
+    else
+        notify "Resize failed: ${file##*/}"
+        status=1
+    fi
+done
+notify "Resized $count image(s) to $pct%."
+exit "$status"
