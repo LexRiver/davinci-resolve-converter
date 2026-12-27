@@ -4,6 +4,10 @@ set -u
 set -o pipefail
 
 proxy_mode=""
+edition=''
+codec=''
+proxy_codec=''
+show_settings=false
 verification=sample
 progress=false
 status=0
@@ -26,11 +30,15 @@ Usage:
   resolve-convert [OPTIONS] <file> [...]
 
 Options:
+  --edition studio|free   Override installed defaults for this run.
+  --codec CODEC           auto, copy (Studio), dnxhr-sq, dnxhr-hq, dnxhr-hqx
+  --proxy-codec CODEC     auto, h264 (Studio), prores, dnxhr-lb
+  --show-settings         Print edition, master codec and proxy codec preferences.
   --auto-proxy      Convert MP4 and prefer LRF video, falling back to the master.
-  --master-proxy    Convert MP4 and encode H.264 directly from the master.
+  --master-proxy    Convert MP4 and encode the proxy directly from the master.
   --progress        Show Zenity progress if a graphical desktop is available.
-  --proxy-only      Encode a ProRes proxy from MOV.
-  --full-verify     Hash all copied video and decoded audio instead of sampling video.
+  --proxy-only      Encode a proxy from MOV (default: ProRes Proxy).
+  --full-verify     Hash copied video and decoded audio; decode transcoded masters.
   -h, --help
       Show this help.
 EOF
@@ -40,6 +48,16 @@ original_args=("$@")
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --edition|--codec|--proxy-codec)
+            [[ -n ${2:-} && $2 != -* ]] || { usage >&2; exit 1; }
+            case $1 in
+                --edition) edition=$2 ;;
+                --codec) codec=${2//_/-} ;;
+                --proxy-codec) proxy_codec=${2//_/-} ;;
+            esac
+            shift 2
+            ;;
+        --show-settings) show_settings=true; shift ;;
         --progress)
             progress=true
             shift
@@ -70,6 +88,39 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# Preferences are data, never shell code. Selecting an edition resets its
+# codec defaults so a Studio preference cannot leak into a Free conversion.
+defaults="${HOME:?}/.local/share/resolve-convert/defaults"
+if [[ -z $edition && -f $defaults ]]; then
+    read -r edition saved_codec saved_proxy < "$defaults" || exit 1
+    codec=${codec:-$saved_codec}
+    proxy_codec=${proxy_codec:-$saved_proxy}
+fi
+edition=${edition:-studio}
+codec=${codec:-auto}
+proxy_codec=${proxy_codec:-auto}
+case $edition in studio|free) ;; *) echo "Invalid edition: $edition" >&2; exit 1 ;; esac
+case $codec in auto|copy|dnxhr-sq|dnxhr-hq|dnxhr-hqx) ;; *) echo "Invalid codec: $codec" >&2; exit 1 ;; esac
+case $proxy_codec in auto|h264|prores|dnxhr-lb) ;; *) echo "Invalid proxy codec: $proxy_codec" >&2; exit 1 ;; esac
+if [[ $edition == free && ( $codec == copy || $proxy_codec == h264 ) ]]; then
+    echo 'Free requires a DNxHR master and a ProRes or DNxHR proxy.' >&2
+    exit 1
+fi
+if [[ $show_settings == true ]]; then
+    printf '%s %s %s\n' "$edition" "$codec" "$proxy_codec"
+    exit 0
+fi
+# Only the default Studio profile can pass through a camera proxy unchanged.
+copy_lrf=false
+if [[ $proxy_codec == auto ]]; then
+    if [[ $edition == free || $proxy_mode == --proxy-only ]]; then
+        proxy_codec=prores
+    else
+        proxy_codec=h264
+        copy_lrf=true
+    fi
+fi
 
 report_failure() {
     status=1
@@ -156,8 +207,20 @@ stream_hashes() {
         -c:v copy -c:a pcm_s24le -f streamhash -hash sha256 -
 }
 
+audio_hashes() {
+    ffmpeg -nostdin -v error -xerror -i "$1" -map 0:a -c:a pcm_s24le -f streamhash -hash sha256 -
+}
+
+matches_profile() {
+    local profile
+    [[ -f $1 && ! -L $1 ]] || return 1
+    profile=$(ffprobe -v error -select_streams v:0 -show_entries stream=profile \
+        -of default=nw=1:nk=1 "$1") || return 1
+    [[ ${profile,,} == "dnxhr ${2##*-}" ]]
+}
+
 verify_conversion() {
-    local src=$1 dst=$2 original converted intervals h1 h2 i
+    local src=$1 dst=$2 expected=${3:-copy} original converted intervals h1 h2 i
     local bytes count=16 duration end
     local -a before after
     original=$(conversion_metadata "$src" 0) || return 1
@@ -165,6 +228,11 @@ verify_conversion() {
     mapfile -t before <<< "$original"
     mapfile -t after <<< "$converted"
     [[ ${#before[@]} == ${#after[@]} ]] || return 1
+    if [[ $expected != copy ]]; then
+        matches_profile "$dst" "$expected" || return 1
+        # Only the codec may change; still compare geometry, rate and frame count.
+        before[0]="${before[0]%% *} dnxhd ${before[0]#* * }"
+    fi
     for i in "${!before[@]}"; do
         if [[ ${before[i]#* } != "${after[i]#* }" ]] ||
            ! compare_duration "${before[i]%% *}" "${after[i]%% *}"; then
@@ -173,6 +241,18 @@ verify_conversion() {
         fi
     done
 
+    if [[ $expected != copy ]]; then
+        # Lossy DNxHR video cannot have the source packet hashes.
+        if [[ $verification == full ]]; then
+            ffmpeg -nostdin -v error -xerror -i "$dst" -map 0:v:0 -f null - || return 1
+            if (( ${#before[@]} > 1 )); then
+                h1=$(audio_hashes "$src") || return 1
+                h2=$(audio_hashes "$dst") || return 1
+                [[ -n $h1 && $h1 == "$h2" ]] || return 1
+            fi
+        fi
+        return 0
+    fi
     if [[ $verification == sample ]]; then
         bytes=$(stat -c %s -- "$src") || return 1
         if (( bytes > 1000000000 )); then count=32; fi
@@ -307,10 +387,64 @@ run_ffmpeg() {
     printf '# %s/%s — %s — Verifying %s\n99\n' "$file_number" "$file_count" "$label" "$title" >&3
 }
 
+choose_master_codec() {
+    local format
+    if [[ $codec != auto ]]; then
+        echo "$codec"
+    elif [[ $edition == studio ]]; then
+        echo copy
+    else
+        format=$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt \
+            -of default=nw=1:nk=1 "$1") || return 1
+        # HEVC often omits bits_per_raw_sample. Prefer HQX for unknown formats.
+        case $format in
+            yuv*p|nv12|nv21|rgb24|bgr24|gray|yuyv422|uyvy422) echo dnxhr-hq ;;
+            *) echo dnxhr-hqx ;;
+        esac
+    fi
+}
+
+check_master_space() {
+    local src=$1 width height frames bytes audio available needed
+    shift
+    IFS=, read -r width height frames < <(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=width,height,nb_frames -of csv=p=0 "$src") || return 1
+    [[ $width =~ ^[0-9]+$ && $height =~ ^[0-9]+$ ]] || return 1
+    if (( width < 256 || height < 120 || width % 2 )); then
+        space_error='DNxHR requires at least 256×120 and even width'
+        return 1
+    fi
+    [[ $frames =~ ^[1-9][0-9]*$ ]] || return 0
+    # DNxHR has fixed packet sizes for a given raster and profile. Measure one
+    # synthetic frame instead of estimating from the compressed input bitrate.
+    bytes=$(ffmpeg -nostdin -v error -f lavfi -i "color=size=${width}x${height}" \
+        -frames:v 1 "$@" -f dnxhd - | wc -c) || return 1
+    (( bytes > 0 )) || return 1
+    audio=$(ffprobe -v error -select_streams a -show_entries stream=sample_rate,channels,duration \
+        -of csv=p=0 "$src" | LC_ALL=C awk -F, '{s+=$1*$2*$3*3} END {printf "%.0f",s}') || return 1
+    available=$(df -B1 --output=avail -- "${src%/*}/" | awk 'NR==2 {print $1}') || return 1
+    [[ $available =~ ^[0-9]+$ ]] || return 1
+    needed=$(( (frames * bytes + audio) * 101 / 100 ))
+    echo "Estimated master size: $((needed / 1048576)) MiB (including 1% margin)"
+    if (( needed > available )); then
+        space_error="Not enough space: master needs approximately $((needed / 1048576)) MiB"
+        return 1
+    fi
+}
+
 convert_to_mov() {
-    run_ffmpeg "${3:-Original MP4 → MOV (video copy)}" "$1" \
-        -i "$1" -map 0:v:0 -map '0:a?' -map_metadata 0 -map_chapters 0 \
-        -c:v copy -c:a pcm_s24le "$2"
+    local selected=${3:-copy} title=${4:-'Original MP4 → MOV (video copy)'} pix=yuv422p
+    local -a video=(-c:v copy)
+    if [[ $selected != copy ]]; then
+        [[ $selected == dnxhr-hqx ]] && pix=yuv422p10le
+        title="Master MOV — ${selected^^}"
+        video=(-c:v dnxhd -profile:v "${selected//-/_}" -pix_fmt "$pix" -threads:v 4)
+        stage 'Checking disk space'
+        check_master_space "$1" "${video[@]}" || return 1
+        video+=(-fps_mode passthrough)
+    fi
+    run_ffmpeg "$title" "$1" -noautorotate -i "$1" -map 0:v:0 -map '0:a?' \
+        -map_metadata 0 -map_chapters 0 "${video[@]}" -c:a pcm_s24le "$2"
 }
 
 frame_times() {
@@ -357,13 +491,20 @@ duplication_filter() {
     printf 'fps=%s%s' "$rate" "$gaps"
 }
 
-encode_h264() {
+encode_proxy() {
     local master=$1 dst=$2 filter=$3 title=$4 audio=0
-    local -a inputs=() encoder=(-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p)
+    local -a inputs=() encoder audio_codec=(-c:a copy)
+    case $proxy_codec in
+        h264) encoder=(-c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -g 30) ;;
+        prores) encoder=(-c:v prores_ks -profile:v 0 -pix_fmt yuv422p10le) ;;
+        dnxhr-lb) encoder=(-c:v dnxhd -profile:v dnxhr_lb -pix_fmt yuv422p -threads:v 4) ;;
+    esac
+    # Standalone MOVs may still contain AAC; our own masters already have PCM.
+    if [[ $proxy_mode == --proxy-only ]]; then audio_codec=(-c:a pcm_s24le); fi
     if [[ -n ${5:-} ]]; then
         if [[ ${6:-} == vaapi ]]; then
             inputs=(-vaapi_device /dev/dri/renderD128 -hwaccel vaapi -hwaccel_output_format vaapi)
-            encoder=(-c:v h264_vaapi -qp 16 -bf 0)
+            encoder=(-c:v h264_vaapi -qp 16 -bf 0 -g 30)
         fi
         inputs+=(-i "$5")
         audio=1
@@ -371,13 +512,16 @@ encode_h264() {
     run_ffmpeg "$title" "$master" "${inputs[@]}" -i "$master" \
         -map 0:v:0 -map "$audio:a?" -map_metadata "$audio" -map_metadata:s:v:0 "$audio:s:v:0" \
         -vf "$filter" -fps_mode passthrough "${encoder[@]}" \
-        -g 30 -c:a copy "$dst" && verify_proxy "$master" "$dst"
+        "${audio_codec[@]}" "$dst" && verify_proxy "$master" "$dst"
 }
 
 make_proxy() (
     local master=$1 source=$2 dir destination lrf temporary="" method mode filter
     local ratio rate frames fixed dimensions check_alignment reason='no matching LRF' backend candidate title
     local -a backends=(cpu)
+    local proxy_name=${proxy_codec^^}
+    [[ $proxy_codec == h264 ]] && proxy_name=H.264
+    [[ $proxy_codec == prores ]] && proxy_name=ProRes
     local scale="scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
     dir="${master%/*}/Proxy"
     destination="$dir/${master##*/}"
@@ -400,7 +544,13 @@ make_proxy() (
                 break
             fi
             reason='LRF conversion or verification failed'
-            if [[ $mode == copy ]] && convert_to_mov "$lrf" "$tmpdir/camera.mov" 'LRF proxy' &&
+            if [[ $mode == copy && $copy_lrf == false ]]; then
+                candidate="$tmpdir/camera.mov"
+                if encode_proxy "$master" "$candidate" "$scale" "LRF $proxy_name proxy" "$lrf"; then
+                    temporary=$candidate
+                    method="DJI LRF → $proxy_name"
+                fi
+            elif [[ $mode == copy ]] && convert_to_mov "$lrf" "$tmpdir/camera.mov" copy 'LRF proxy' &&
                verify_conversion "$lrf" "$tmpdir/camera.mov" &&
                verify_proxy "$master" "$tmpdir/camera.mov"; then
                 temporary="$tmpdir/camera.mov"
@@ -410,14 +560,14 @@ make_proxy() (
                 filter=$(duplication_filter "$master" "$lrf" "$ratio" "$rate" "$frames" "$fixed" "$check_alignment") || {
                     reason='LRF alignment could not be confirmed'; break
                 }
-                if [[ $dimensions == 1280x720 && $fixed == 1 && -w /dev/dri/renderD128 ]]; then
+                if [[ $proxy_codec == h264 && $dimensions == 1280x720 && $fixed == 1 && -w /dev/dri/renderD128 ]]; then
                     backends=(vaapi cpu)
                 fi
                 for backend in "${backends[@]}"; do
                     candidate="$tmpdir/$backend.mov"
-                    title="LRF H.264 proxy ×$ratio ($backend)"
+                    title="LRF $proxy_name proxy ×$ratio ($backend)"
                     if [[ $backend == cpu ]]; then filter+=",$scale"; fi
-                    encode_h264 "$master" "$candidate" "$filter" "$title" "$lrf" "$backend" || continue
+                    encode_proxy "$master" "$candidate" "$filter" "$title" "$lrf" "$backend" || continue
                     if [[ $fixed != 1 ]]; then
                         frame_times "$candidate" > "$tmpdir/proxy.pts" &&
                             cmp -s "$tmpdir/master.pts" "$tmpdir/proxy.pts" || continue
@@ -430,23 +580,14 @@ make_proxy() (
             break
         done
     fi
-    if [[ $proxy_mode == --proxy-only ]]; then
-        method='ProRes Proxy'
-        temporary="$tmpdir/generated.mov"
-
-        run_ffmpeg "$method" "$master" -i "$master" -map 0:v:0 -map '0:a?' \
-            -vf "$scale" \
-            -c:v prores_ks -profile:v 0 -pix_fmt yuv422p10le -fps_mode passthrough \
-            -c:a pcm_s24le -map_metadata 0 "$temporary" || return 1
-        verify_proxy "$master" "$temporary" || return 1
-    elif [[ -z $temporary ]]; then
-        method='Master H.264 proxy'
+    if [[ -z $temporary ]]; then
+        method="Master $proxy_name proxy"
         if [[ $proxy_mode == --auto-proxy ]]; then
             method+=" ($reason)"
             echo "$method" >&2
         fi
         temporary="$tmpdir/generated.mov"
-        encode_h264 "$master" "$temporary" "$scale" "$method" || return 1
+        encode_proxy "$master" "$temporary" "$scale" "$method" || return 1
     fi
     mv -nT -- "$temporary" "$destination" && [[ ! -e "$temporary" ]] || return 1
     echo "Proxy ready ($method): $destination"
@@ -459,7 +600,7 @@ process_proxy() {
 }
 
 # Check dependencies
-for cmd in ffmpeg ffprobe realpath awk mktemp stat cmp sort; do
+for cmd in ffmpeg ffprobe realpath awk mktemp stat cmp sort df wc; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Missing command: $cmd"
         exit 1
@@ -531,13 +672,17 @@ for input in "$@"; do
     fi
 
     output="${input%.*}.mov"
+    master_codec=$(choose_master_codec "$input") || { report_failure 'Cannot probe input video'; continue; }
+    echo "Master codec: $master_codec"
 
     if [[ -e "$output" || -L "$output" ]]; then
-        if [[ -z "$proxy_mode" ]]; then
+        if [[ $master_codec != copy ]] && ! matches_profile "$output" "$master_codec"; then
+            report_failure "Existing MOV is not $master_codec — move it aside first"
+        elif [[ -z "$proxy_mode" ]]; then
             echo "Conversion skipped: $output already exists"
         elif [[ -f "$output" && -f "${output%/*}/Proxy/${output##*/}" ]]; then
             echo "Master and proxy already exist: $output"
-        elif [[ -f "$output" && ! -L "$output" ]] && verify_conversion "$input" "$output"; then
+        elif [[ -f "$output" && ! -L "$output" ]] && verify_conversion "$input" "$output" "$master_codec"; then
             process_proxy "$output" "$input"
         else
             report_failure 'Existing master failed verification'
@@ -559,9 +704,10 @@ for input in "$@"; do
     echo "Converting..."
 
 
-    if ! convert_to_mov "$input" "$temporary"; then
+    space_error=''
+    if ! convert_to_mov "$input" "$temporary" "$master_codec"; then
 
-        report_failure 'Conversion failed — original preserved'
+        report_failure "${space_error:-Conversion failed — original preserved}"
         cleanup
         tmpdir=""
         continue
@@ -569,7 +715,7 @@ for input in "$@"; do
 
     # Verify converted content
     if [[ ! -s "$temporary" ]] ||
-       ! verify_conversion "$input" "$temporary"; then
+       ! verify_conversion "$input" "$temporary" "$master_codec"; then
 
         report_failure 'Verification failed — original preserved'
         cleanup

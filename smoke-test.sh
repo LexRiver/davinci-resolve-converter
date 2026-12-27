@@ -9,13 +9,25 @@ scripts=$HOME/.local/share/nautilus/scripts
 mkdir -p "$scripts"
 old='Convert MP4 to MOV and Delete MP4'
 echo retired > "$scripts/$old"
-./deploy.sh --dry-run --with-jpeg
+echo retired > "$scripts/Resize JPG (Custom %)"
+./deploy.sh --dry-run --with-jpeg --edition free
+[[ ! -f "$HOME/.local/share/resolve-convert/defaults" ]]
+./deploy.sh --cli-only --edition free --codec dnxhr-sq --proxy-codec dnxhr-lb
+[[ -f "$scripts/$old" && ! -e "$scripts/Convert MP4 to MOV" ]]
+[[ $("$HOME/.local/bin/resolve-convert" --show-settings) == 'free dnxhr-sq dnxhr-lb' ]]
+if ./deploy.sh --edition free --codec copy; then exit 1; fi
+if ./deploy.sh --edition free --proxy-codec h264; then exit 1; fi
+if ./deploy.sh --edition invalid; then exit 1; fi
 [[ -f "$scripts/$old" && ! -e "$HOME/.local/bin/resize-jpg" ]]
-./deploy.sh
+./deploy.sh --edition free --with-jpeg --dry-run
+[[ $("$HOME/.local/bin/resolve-convert" --show-settings) == 'free dnxhr-sq dnxhr-lb' ]]
+./deploy.sh --edition studio
+[[ -s "$HOME/.local/share/resolve-convert/retired/Resize JPG (Custom %)" ]]
 [[ ! -e "$scripts/$old" && -s "$HOME/.local/share/resolve-convert/retired/$old" ]]
 [[ -x "$HOME/.local/bin/resolve-convert" && ! -e "$HOME/.local/bin/resize-jpg" ]]
 if compgen -G "$scripts/Resize JPG*" >/dev/null; then exit 1; fi
 ./deploy.sh --with-jpeg
+[[ ! -e "$scripts/Resize JPG (Custom %)" && -x "$scripts/Resize JPG (Custom percent)" ]]
 [[ -x "$HOME/.local/bin/resize-jpg" && -x "$scripts/Resize JPG to half size" ]]
 ./deploy.sh
 [[ -x "$HOME/.local/bin/resize-jpg" && -x "$scripts/Resize JPG to half size" ]]
@@ -101,6 +113,32 @@ ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=60:duration=1 -frames:v 5
 ffmpeg -v error -f lavfi -i testsrc2=size=160x90:rate=30:duration=1 -c:v libx264 -f mp4 odd.LRF
 "$scripts/Convert MP4 to MOV and generate Proxy" odd.mp4
 [[ $(probe Proxy/odd.mov v:0 width,nb_frames) == 160,59 ]]
+# Free must not copy a camera codec into either a master or a proxy.
+# Simulate a full filesystem without filling the test runner's actual disk.
+cp full.mp4 nospace.mp4
+printf '%s\n' '#!/bin/sh' 'echo Avail; echo 0' > "$HOME/.local/bin/df"
+chmod +x "$HOME/.local/bin/df"
+if resolve-convert --edition free -- nospace.mp4; then exit 1; fi
+[[ ! -e nospace.mov && -s nospace.mp4 ]]
+rm "$HOME/.local/bin/df"
+cp full.mp4 free.mp4
+cp full.LRF free.LRF
+resolve-convert --edition free --full-verify --auto-proxy -- free.mp4
+[[ $(probe free.mov v:0 codec_name,profile) == 'dnxhd,DNXHR HQ' ]]
+[[ $(probe Proxy/free.mov v:0 codec_name,width) == prores,160 ]]
+[[ $(audio_digest Proxy/free.mov) == "$(audio_digest free.mov)" ]]
+if resolve-convert --edition free -- full.mp4; then exit 1; fi
+ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=25:duration=1 -pix_fmt yuv420p10le -c:v libx264 ten.mp4
+resolve-convert --edition free -- ten.mp4
+[[ $(probe ten.mov v:0 profile,pix_fmt) == 'DNXHR HQX,yuv422p10le' ]]
+cp full.mp4 small.mp4
+resolve-convert --edition free --codec dnxhr-sq --proxy-codec dnxhr-lb --master-proxy -- small.mp4
+[[ $(probe small.mov v:0 profile) == 'DNXHR SQ' ]]
+[[ $(probe Proxy/small.mov v:0 profile) == 'DNXHR LB' ]]
+cp odd.mp4 freeodd.mp4
+cp odd.LRF freeodd.LRF
+resolve-convert --edition free --auto-proxy -- freeodd.mp4
+[[ $(probe Proxy/freeodd.mov v:0 codec_name,width,nb_frames) == prores,160,59 ]]
 # One missing frame: build LRFs from the odd and even master pictures.
 ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=60 -frames:v 121 \
     -timecode 01:02:03:02 -c:v libx264 -crf 12 shifted.mp4

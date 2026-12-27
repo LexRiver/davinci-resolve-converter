@@ -1,69 +1,132 @@
 # DaVinci Resolve Converter for Linux
 
-**Fix missing MP4 audio and generate editing proxies from the right-click menu in GNOME Files (Nautilus).** Built for DaVinci Resolve Studio on Ubuntu, with shortcuts for DJI cameras and a command-line interface for other Linux desktops.
+Linux video converter and proxy generator for DaVinci Resolve and DaVinci Resolve Studio. Fix missing AAC audio, reuse DJI LRF footage, and generate GPU-accelerated proxies from the command line or GNOME Files (Nautilus).
 
-If a clip plays in Resolve but its AAC audio is missing, this tool uses FFmpeg to **copy the video without re-encoding** and convert every audio track to **24-bit PCM** in a QuickTime MOV. It can also create a smaller working copy for editing, called a proxy.
+Use it with ordinary MP4 files from cameras, phones or screen recorders. DJI footage is optional. All processing runs locally with FFmpeg. You don't need to install anything inside Resolve.
 
-You don't need a DJI camera. Any compatible MP4 can be converted, and proxies can be generated from the original video. If your camera records a separate low-resolution `.LRF` file, the tool can often reuse it instead of decoding 4K footage.
+## Which edition should I choose?
 
-> [!IMPORTANT]
-> The master MOV retains the original video codec. If your version of Resolve cannot decode that video, changing the audio and container won't fix it. Test one short clip before converting a whole shoot.
+- **Studio** (default): if you can see the video but can't hear the audio, copy the original video without re-encoding and convert every audio track to 24-bit PCM in a QuickTime MOV. This is the fast path.
+- **Free**: if Resolve on Linux can't decode the video either, transcode it to DNxHR and convert audio to 24-bit PCM. Proxies default to ProRes Proxy, not H.264. This takes longer and requires substantially more disk space.
 
-## Compatibility
+[Blackmagic's Resolve 20 codec list](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_20_Supported_Codec_List.pdf) lists H.264 and H.265 decoding as Studio-only on Linux. A container change alone does not fix that limitation. The Free profile targets the listed Linux formats; compatibility can vary by Resolve version and hardware. **Try a short clip in your own installation before converting an entire shoot.**
 
-- **Desktop:** The shortcuts target GNOME Files (Nautilus) on Ubuntu. They should also work on other Linux distributions with Nautilus script support and the dependencies below. Other file managers can use the [command-line tools](#command-line).
-- **Cameras:** No camera-specific software is required. DJI `.LRF` reuse is optional. Other cameras can use the MP4 workflow without a sidecar.
-- **Resolve Free on Linux:** This is not a general Free-edition transcoder. [Blackmagic's Resolve 20 codec list](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_20_Supported_Codec_List.pdf) lists H.264 and H.265 decoding as Studio-only on Linux. Copying these streams to MOV does not make them readable in Free. The combined proxy actions also use H.264 or the camera codec. For Free, use a supported master format such as DNxHR with PCM audio. **Generate Proxy from MOV** can create a ProRes proxy for an already compatible MOV. Check the codec list for your installed version.
+## Installation
 
-## Quick start on Ubuntu
+### Dependencies
 
-### 1. Install dependencies
+The command-line tools work independently of Nautilus. On Ubuntu or Debian:
 
 ```sh
 sudo apt update
-sudo apt install ffmpeg zenity python3 util-linux
+sudo apt install ffmpeg python3 coreutils diffutils mawk
 ```
 
-Optional: install ImageMagick for JPEG resizing and `libnotify-bin` for desktop notifications from JPEG resizing and MP4 export:
+For the optional right-click menu and progress dialog:
 
 ```sh
-sudo apt install imagemagick libnotify-bin
+sudo apt install nautilus zenity util-linux libnotify-bin
 ```
 
-The right-click menu requires **GNOME Files (Nautilus)**. On other distributions, install the equivalent packages plus Bash, GNU coreutils, `awk` and `cmp`. Use a recent FFmpeg build with `ffprobe`, `-fps_mode`, `libx264`, AAC and `prores_ks`. The optional Python 3 alignment helper uses only the standard library. GPU acceleration is optional.
+On other Linux distributions, install the equivalent packages:
 
-### 2. Download and install the scripts
+- Bash, GNU coreutils, `awk`, `cmp` and a recent FFmpeg with `ffprobe` and `-fps_mode` support. Look for encoders `dnxhd` (DNxHR), `prores_ks`, `libx264` and `aac` for the corresponding workflows. Distribution FFmpeg packages vary.
+- Python 3 (standard library only) for the optional one-frame LRF alignment check. Without it, ambiguous clips fall back to the master.
+- GNOME Files with Nautilus script support for right-click actions. Zenity and `setsid` provide progress and cancellation. `notify-send` is optional for MP4 export.
+- A compatible VAAPI driver and FFmpeg build for GPU acceleration of eligible H.264 proxies. CPU encoding is available without a GPU.
 
-On GitHub, choose **Code → Download ZIP**, extract it, then open a terminal in the folder containing `deploy.sh`. Alternatively, if you have Git installed:
+### Download
 
 ```sh
 git clone https://github.com/LexRiver/davinci-resolve-converter.git
 cd davinci-resolve-converter
 ```
 
-Run these commands **as your desktop user, without `sudo`**:
+Or choose **Code → Download ZIP** on GitHub, extract the archive, open a terminal in the extracted folder, and use `bash deploy.sh` instead of `./deploy.sh` below.
+
+### Install as your desktop user, without sudo
+
+Choose **one** of these commands. Add `--dry-run` to preview the changes.
 
 ```sh
-bash deploy.sh --dry-run
-bash deploy.sh
+# CLI and Nautilus shortcuts
+./deploy.sh --edition studio
+./deploy.sh --edition free
+
+# CLI only, without touching Nautilus scripts
+./deploy.sh --cli-only --edition free
 ```
 
-The first command previews the paths. The second installs **video actions only** by default. To include the optional JPEG actions, run this instead:
+The installer puts executables in `~/.local/bin/` and optional menu shortcuts in `~/.local/share/nautilus/scripts/`. Back up any customizations to matching files first. `--cli-only` skips menu installation and does not remove previously installed shortcuts.
+
+On a fresh installation, `./deploy.sh` defaults to Studio. Explicit edition and codec preferences are saved in `~/.local/share/resolve-convert/defaults` for both CLI and menu actions. Selecting an edition resets unspecified codecs to `auto`. Running the installer without profile options keeps saved preferences.
+
+## Command line
+
+The examples use `resolve-convert` on your `PATH`. If the command isn't found, use `~/.local/bin/resolve-convert` instead. Quote paths containing spaces. Options go before `--`, followed by one or more input files.
 
 ```sh
-bash deploy.sh --with-jpeg
+# Convert MP4 to a master MOV using the installed defaults
+resolve-convert -- 'Camera 01.MP4'
+
+# Create a master and an automatic proxy for each recording
+resolve-convert --auto-proxy -- DJI_001.MP4 DJI_002.MP4
+
+# Override defaults for one run, ignoring any LRF
+resolve-convert --edition free --codec dnxhr-sq --proxy-codec dnxhr-lb --master-proxy -- clip.mp4
+
+# Generate a proxy for an existing MOV
+resolve-convert --proxy-only -- edit.mov
+
+# Export H.264/AAC for sharing, not as a Free editing master
+resolve-export -- edit.mov
+
+resolve-convert --show-settings
+resolve-convert --help
 ```
 
-The installer places the helpers in `~/.local/bin/` and the menu shortcuts in `~/.local/share/nautilus/scripts/`. It replaces matching files, so back up local customizations first. It does not install anything inside Resolve.
+Add `--progress` for the optional graphical progress dialog. CLI overrides don't change your installation. `--show-settings` prints the selected edition, master codec preference and proxy codec preference, in that order.
 
-### 3. Convert your first clip
+### Choosing codecs
 
-1. In Files, select one or more local MP4 files in a writable folder.
-2. Right-click → **Scripts → Convert MP4 to MOV and generate Proxy**. If you only need audio, choose **Convert MP4 to MOV** instead.
-3. Import the new **master MOV** into Resolve, not the file under `Proxy/`.
-4. If Resolve doesn't link the proxy automatically, right-click the master in the Media Pool, choose **Link Proxy Media**, and select the corresponding proxy. Choose **Playback → Proxy Handling → Prefer Proxies** to edit with it.
+Use the same `--codec` and `--proxy-codec` options with `resolve-convert` for a single run or `./deploy.sh` to set defaults for the menu too. For example:
 
-For example, starting with `DJI_001.MP4` and an optional `DJI_001.LRF`:
+```sh
+./deploy.sh --edition free --codec dnxhr-hqx --proxy-codec dnxhr-lb
+```
+
+**Master (`--codec`):**
+
+- `auto`: copy in Studio. In Free, choose DNxHR HQ for common 8-bit input formats and HQX for higher or unrecognized bit depths.
+- `copy`: preserve the video bitstream (Studio only).
+- `dnxhr-sq`: 8-bit 4:2:2, smaller than HQ. A space-saving option for long recordings.
+- `dnxhr-hq`: 8-bit 4:2:2, high quality.
+- `dnxhr-hqx`: 10-bit 4:2:2, useful for 10-bit footage and color grading.
+
+DNxHR is a lossy intermediate format. SQ and HQ reduce 10-bit sources to 8-bit. The FFmpeg encoder requires at least 256×120 and an even width. When the source frame count is available, the converter estimates master size using a synthetic DNxHR frame, PCM audio and a 1% margin. It checks free space before encoding. **The estimate excludes the proxy.** At 4K/25 fps, HQX video alone can take about 5.5 GB per minute.
+
+**Proxy (`--proxy-codec`):**
+
+- `auto`: Studio uses a matching camera preview directly or generates H.264. Free generates ProRes Proxy. `--proxy-only` defaults to ProRes Proxy in either edition.
+- `prores`: Apple ProRes Proxy, an editing format with independently compressed frames.
+- `dnxhr-lb`: DNxHR LB, an 8-bit low-bandwidth editing format.
+- `h264`: compact H.264 (Studio only). An explicit codec forces encoding even when the camera video could otherwise be copied.
+
+`--edition free` rejects `--codec copy` and `--proxy-codec h264`. Generated proxies fit within 1280×720 without upscaling. Encoding a proxy does not convert an existing MOV master into a Free-compatible format.
+
+## Nautilus right-click menu
+
+Select one or more local files in a writable folder, right-click and choose **Scripts**:
+
+- **Convert MP4 to MOV** — create a master using your installed edition and codec.
+- **Convert MP4 to MOV and generate Proxy** — also create a proxy, preferring a compatible DJI preview.
+- **Convert MP4 to MOV and generate Proxy from Master** — ignore previews and retain all original frames. Use this for frame-accurate editing or slow motion.
+- **Generate Proxy from MOV** — generate a proxy without converting the master again.
+- **Convert MOV to MP4** — export H.264/AAC for sharing.
+
+The MP4-to-MOV and proxy actions display the filename, current step, percentage, and estimated `HH:MM:SS` remaining **for that step**. **Cancel**, Escape or closing the window stops the current operation and the rest of the batch. Unfinished temporary outputs are removed; originals and completed files are kept. Without Zenity or a graphical display, conversion runs without a dialog.
+
+## Using the output in Resolve
 
 ```text
 Footage/
@@ -74,102 +137,64 @@ Footage/
     └── DJI_001.mov   editing proxy
 ```
 
-**Original media is never deleted. Existing outputs are not overwritten.** Allow space for both the master and the proxy. PCM audio can be much larger than AAC.
+Import the **master MOV**, not the proxy. If needed, right-click the master in the Media Pool, select **Link Proxy Media**, choose the matching proxy, then use **Playback → Proxy Handling → Prefer Proxies**.
 
-## Choosing a menu action
-
-- **Convert MP4 to MOV** — copy the first video stream and convert all audio tracks to PCM.
-- **Convert MP4 to MOV and generate Proxy** — prefer compatible DJI LRF footage, otherwise encode from the master.
-- **Convert MP4 to MOV and generate Proxy from Master** — ignore the LRF and retain every original frame in a proxy up to 1280×720. Choose this for frame-accurate edits or slow motion.
-- **Generate Proxy from MOV** — generate a ProRes Proxy from an existing MOV. ProRes is designed for editing and can take substantially more space than an H.264 proxy.
-- **Convert MOV to MP4** — export H.264 video with AAC audio for sharing.
-
-The optional JPEG actions (`--with-jpeg`) resize images to half size or a custom percentage, creating files such as `photo_50pct.jpg`.
-
-### Progress and cancellation
-
-MP4-to-MOV and proxy actions show a Zenity dialog with the file number, current step, progress and estimated `HH:MM:SS` remaining **for that step**. The estimate uses FFmpeg's processing speed and is hidden during verification.
-
-**Cancel**, Escape or closing the window stops the current operation and the rest of the batch. Unfinished temporary outputs are removed, but completed files are kept. If a master was already completed, rerun the combined action to verify and reuse it. Without Zenity or a graphical display, the scripts run without the dialog.
+**Existing outputs are never overwritten.** To switch editions or codecs, move the previous master and proxy aside first. If only the proxy is missing, a combined action can verify and reuse the existing master. Check sync and picture quality before editing.
 
 ## How DJI LRF reuse works
 
-The automatic action looks for a sibling with the same basename and an `.LRF` extension in any capitalization. It checks timing, frame counts, geometry and available timecode rather than assuming a particular camera model or FPS cutoff.
+The automatic action looks for the same basename with a `.LRF` extension (any capitalization). It checks timing, frame count, geometry and available timecode, not the camera model.
 
-1. **Matching frame rate and timing:** copy the LRF video without quality loss and convert its own audio tracks to 24-bit PCM. Verify the result against the LRF and compare its timing and audio layout with the master.
-2. **Compatible half- or quarter-rate LRF:** repeat frames to match the master timeline and encode H.264. Repeating frames does not recover the missing motion. Use the **from Master** action when individual frames matter.
-3. **Missing, incompatible or unverifiable LRF:** generate H.264 from the master. The progress dialog shows the fallback reason.
+1. **Matching timing:** Studio with `auto` copies the camera video and converts the LRF's own audio to PCM. Free or an explicit proxy codec re-encodes the preview and uses the master audio instead.
+2. **Half- or quarter-rate preview:** repeat frames to match the master and encode the chosen proxy format. Repeats don't recover missing motion.
+3. **Missing or incompatible preview:** encode from the master. The dialog shows the fallback reason.
 
-Both H.264 paths copy all PCM tracks from the master without re-encoding audio. Both use the same proxy filename. To switch methods, move the existing proxy aside first.
+Re-encoded proxies from the combined actions copy all master PCM tracks unchanged.
 
 <details>
 <summary>Timing, alignment and hardware acceleration</summary>
 
-For constant-rate footage, extra repeats at the end are trimmed (for example, 422 frames doubled to 843 rather than 844). For irregular timing the converter checks presentation timestamps and tries to preserve gaps.
+Extra repeats at the end of constant-rate recordings are trimmed. For irregular timing, the converter tries to preserve gaps and compares presentation timestamps.
 
-If doubling a constant-rate LRF leaves it one frame short, `resolve-lrf-alignment` compares grayscale samples near the start, middle and end. In this specific case it allows timecode labels differing by up to two frame numbers within the same second. Two clear, consistent matches and no opposing match are required before repeating a frame at the start or end. Ambiguous footage or a missing Python helper falls back to the master.
+If doubling a constant-rate LRF leaves it one frame short, `resolve-lrf-alignment` compares grayscale samples near the start, middle and end. In this specific case, timecode labels may differ by up to two frame numbers within the same second. Two clear matches and no opposing vote are required to pad the start or end. Ambiguous footage falls back to the master.
 
-Generated H.264 proxies are capped at 1280×720 without upscaling, with a maximum keyframe interval of 30 frames. Constant-rate 1280×720 LRF repeats try VAAPI decoding and encoding (QP 16) if `/dev/dri/renderD128` is writable. If this fails, the CPU retries from the LRF using `libx264`, `ultrafast`, CRF 18. Master encodes use those CPU settings too.
+Constant-rate 1280×720 LRF repeats targeting H.264 try VAAPI decoding and encoding (QP 16) if `/dev/dri/renderD128` is writable. On failure the CPU retries using `libx264`, `ultrafast`, CRF 18. Master-derived H.264 proxies use those CPU settings too. DNxHR and ProRes encoding run on the CPU.
 
 </details>
 
-## Command line
+## Verification and troubleshooting
 
-Nautilus isn't required for the command-line tools. The examples below are alternatives; run the one that matches your workflow. Quote paths containing spaces.
+The converter checks master format, dimensions, timing, frame count and audio metadata. Copied video is compared using SHA-256 packet samples at 16 positions, or 32 for sources over 1 GB, including the first and last packets. Intermediate seeks may repeat keyframes. Sampling can miss damage and does not check audio content.
 
-```sh
-# Master only, or master plus an automatic proxy
-~/.local/bin/resolve-convert -- 'Camera 01.MP4'
-~/.local/bin/resolve-convert --progress --auto-proxy -- DJI_001.MP4 DJI_002.MP4
+Use `--full-verify` for full copied-video and decoded audio hashes. DNxHR video cannot match the original packet hashes, so this option instead decodes the transcoded master and compares decoded audio hashes. It cannot prove that two different video encodes depict the same scene. Generated proxies are checked for timing and audio layout.
 
-# Ignore camera previews, or create a ProRes proxy from an existing MOV
-~/.local/bin/resolve-convert --master-proxy -- clip.mp4
-~/.local/bin/resolve-convert --proxy-only -- edit.mov
+- **Missing menu:** select a file, not empty space. Check `./deploy.sh --dry-run` and reopen Files. Non-Nautilus file managers can use the CLI.
+- **No output:** check for existing files, disk space, write permissions and FFmpeg encoder support. Run the equivalent terminal command to see errors.
+- **No dialog:** check `zenity`, `setsid` and the graphical desktop session.
 
-# Export for sharing
-~/.local/bin/resolve-export -- edit.mov
+## Updating and removing
 
-# Show all conversion options
-~/.local/bin/resolve-convert --help
-```
+Run `git pull --ff-only` in your clone or download the latest ZIP, then rerun `./deploy.sh` with your installation options. Retired shortcuts are archived under `~/.local/share/resolve-convert/retired/`; unrelated scripts are not removed.
 
-### Verification
-
-The default checks compare video codec, dimensions, frame count, rate and duration, plus each audio track's PCM format, channel count, sample rate and duration. For copied video, SHA-256 hashes are compared at 16 positions, or 32 if the source exceeds 1 GB (1,000,000,000 bytes). The first and last packets are included; intermediate seeks may land on the same keyframe in short clips.
-
-Sampling can miss damage between checks and audio changes that leave metadata intact. For a full comparison of copied video and decoded audio, including when reusing an existing master to create a missing proxy, use:
-
-```sh
-~/.local/bin/resolve-convert --full-verify --auto-proxy -- DJI_001.MP4
-```
-
-Full hashing is never automatic. Re-encoded video cannot match the original packet hashes; generated proxies are checked for timing and audio layout instead. Check sync in Resolve before editing.
-
-## Troubleshooting
-
-- **No Scripts menu:** select a local file rather than empty space. Check that you are using Nautilus and that `bash deploy.sh --dry-run` lists the expected scripts directory. Reopen Files if necessary.
-- **Nothing was generated:** look for an existing output with the same name and check free space and write permissions. Run the equivalent command in a terminal to see FFmpeg errors.
-- **The proxy was generated from the master:** check the LRF basename and timecode. Not every recording mode produces an interchangeable preview. The master fallback is intentional when sync is uncertain.
-- **No progress window:** check that `zenity` and `setsid` are installed and run from a graphical desktop.
-
-## Updating and removing the scripts
-
-To update, download the new release or run `git pull --ff-only` in your clone, then rerun `bash deploy.sh` (or `bash deploy.sh --with-jpeg` to update the JPEG tools too). A video-only update leaves existing JPEG tools untouched. The installer archives the two retired deletion actions and the old LRF-only action under `~/.local/share/resolve-convert/retired/`. It leaves unrelated scripts alone.
-
-To uninstall, run `bash deploy.sh --dry-run` (add `--with-jpeg` if applicable) to list the paths and remove only the installed files belonging to this project. Do not remove the shared `~/.local/bin` or Nautilus scripts directories. Generated media is independent of the installation.
+To uninstall, preview the paths with `./deploy.sh --dry-run` using the same installation options. Remove only this project's files and any saved `~/.local/share/resolve-convert/defaults`. Do not remove shared directories or your media.
 
 ## Testing and reporting issues
 
-```sh
-./smoke-test.sh
-```
+`./smoke-test.sh` installs to a temporary home, generates synthetic footage and simulates the dialog. It requires Python 3 and ImageMagick in addition to the video tools, but not Resolve, private recordings, a GPU or a desktop session.
 
-The test installs into a temporary home, generates synthetic clips and images, and simulates the dialog. It requires Python 3 and ImageMagick in addition to the video tools. It does not require Resolve, DJI hardware, a GPU or private footage.
-
-When reporting a problem, include your distribution, FFmpeg version, camera model and recording mode if applicable, chosen action and terminal error. Remove private paths and identifying metadata before sharing logs. Please don't include personal footage in a pull request.
+For bug reports, include your distribution, Resolve edition and version, FFmpeg version, selected codec, camera mode if relevant, and terminal errors. Remove private paths and identifying metadata before sharing logs.
 
 ## License
 
-[MIT License](LICENSE) © 2026 [LexRiver](https://github.com/LexRiver).
+[MIT License](LICENSE) © 2026 [LexRiver](https://github.com/LexRiver). Independent project, not affiliated with Blackmagic Design or DJI.
 
-This is an independent project, not affiliated with Blackmagic Design or DJI.
+## Optional bonus: JPEG resizing
+
+Video installations don't require ImageMagick. To add **Resize JPG (Custom percent)** and **Resize JPG to half size**:
+
+```sh
+sudo apt install imagemagick zenity libnotify-bin
+./deploy.sh --with-jpeg
+```
+
+You can combine options, for example `./deploy.sh --edition free --with-jpeg`. For command-line use, `resize-jpg 50 -- photo.jpg` creates `photo_50pct.jpg`. A normal video-only update leaves existing JPEG tools untouched.
