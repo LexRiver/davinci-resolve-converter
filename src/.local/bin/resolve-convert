@@ -10,6 +10,9 @@ proxy_codec=''
 show_settings=false
 verification=sample
 progress=false
+progress_lines=false
+hardware=true
+proxy_height=720
 status=0
 tmpdir=""
 
@@ -30,7 +33,10 @@ Usage:
   resolve-convert [OPTIONS] <file> [...]
 
 Options:
-  --edition studio|free   Override installed defaults for this run.
+  --edition studio|free|both   Override installed defaults (both defaults to Studio).
+  --proxy-height 720|540|360  Bound generated proxy size (default 720).
+  --no-hardware            Disable VAAPI and use CPU encoding.
+  --progress-lines         Emit progress text (# ...) and percentages to stdout.
   --codec CODEC           auto, copy (Studio), dnxhr-sq, dnxhr-hq, dnxhr-hqx
   --proxy-codec CODEC     auto, h264 (Studio), prores, dnxhr-lb
   --show-settings         Print edition, master codec and proxy codec preferences.
@@ -48,10 +54,13 @@ original_args=("$@")
 # Parse options
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --edition|--codec|--proxy-codec)
+        --progress-lines) progress_lines=true; shift ;;
+        --no-hardware) hardware=false; shift ;;
+        --edition|--codec|--proxy-codec|--proxy-height)
             [[ -n ${2:-} && $2 != -* ]] || { usage >&2; exit 1; }
             case $1 in
                 --edition) edition=$2 ;;
+                --proxy-height) proxy_height=$2 ;;
                 --codec) codec=${2//_/-} ;;
                 --proxy-codec) proxy_codec=${2//_/-} ;;
             esac
@@ -100,7 +109,8 @@ fi
 edition=${edition:-studio}
 codec=${codec:-auto}
 proxy_codec=${proxy_codec:-auto}
-case $edition in studio|free) ;; *) echo "Invalid edition: $edition" >&2; exit 1 ;; esac
+case $proxy_height in 720|540|360) ;; *) echo 'Invalid proxy height' >&2; exit 1 ;; esac
+case $edition in studio|free|both) ;; *) echo "Invalid edition: $edition" >&2; exit 1 ;; esac
 case $codec in auto|copy|dnxhr-sq|dnxhr-hq|dnxhr-hqx) ;; *) echo "Invalid codec: $codec" >&2; exit 1 ;; esac
 case $proxy_codec in auto|h264|prores|dnxhr-lb) ;; *) echo "Invalid proxy codec: $proxy_codec" >&2; exit 1 ;; esac
 if [[ $edition == free && ( $codec == copy || $proxy_codec == h264 ) ]]; then
@@ -111,6 +121,7 @@ if [[ $show_settings == true ]]; then
     printf '%s %s %s\n' "$edition" "$codec" "$proxy_codec"
     exit 0
 fi
+if [[ $edition == both ]]; then edition=studio; fi
 # Only the default Studio profile can pass through a camera proxy unchanged.
 copy_lrf=false
 if [[ $proxy_codec == auto ]]; then
@@ -118,7 +129,7 @@ if [[ $proxy_codec == auto ]]; then
         proxy_codec=prores
     else
         proxy_codec=h264
-        copy_lrf=true
+        if [[ $proxy_height == 720 ]]; then copy_lrf=true; fi
     fi
 fi
 
@@ -322,6 +333,9 @@ lrf_mode() {
             tc=m["TAG:timecode"]; other=p["TAG:timecode"]
             check_alignment=(2*p["nb_frames"]+1 == m["nb_frames"])
             if (tc && other && tc != other) {
+                # Some DJI clips have an exact 2:1 count but the first LRF picture
+                # matches master frame 1 instead of 0. Verify before shifting.
+                if (2*p["nb_frames"] == m["nb_frames"]) check_alignment=1
                 # A small label discrepancy is only a reason to inspect pictures,
                 # never enough by itself to infer the offset.
                 diff=substr(other,10)-substr(tc,10)
@@ -344,7 +358,7 @@ lrf_mode() {
             delta=p["duration"]-m["duration"]-extra*high[2]/high[1]
             if (delta < -0.00001 || delta > 0.00001) exit 1
             fixed=(m["r_frame_rate"]==m["avg_frame_rate"] && p["r_frame_rate"]==p["avg_frame_rate"])
-            if (!fixed && extra) exit 1
+            if (!fixed && (extra || check_alignment)) exit 1
             print ratio, m["r_frame_rate"], m["nb_frames"], fixed, p["width"] "x" p["height"], check_alignment
         }' <<< "$master"$'\n---\n'"$candidate"
 }
@@ -426,6 +440,9 @@ check_master_space() {
     [[ $available =~ ^[0-9]+$ ]] || return 1
     needed=$(( (frames * bytes + audio) * 101 / 100 ))
     echo "Estimated master size: $((needed / 1048576)) MiB (including 1% margin)"
+    if [[ $progress_lines == true ]]; then
+        printf '# Estimated master: %d MiB · Available: %d MiB\n' "$((needed / 1048576))" "$((available / 1048576))" >&3
+    fi
     if (( needed > available )); then
         space_error="Not enough space: master needs approximately $((needed / 1048576)) MiB"
         return 1
@@ -460,8 +477,11 @@ duplication_filter() {
             stage 'Checking LRF picture alignment'
             side=$("$(dirname -- "$0")/resolve-lrf-alignment" "$master" "$lrf" "$rate" "$frames") || return 1
             [[ $side == start || $side == stop ]] || return 1
-            pad=",tpad=$side=1:${side}_mode=clone"
-            echo "LRF: cloning one frame at $side" >&2
+            # With an even frame count and zero offset there is nothing to pad.
+            if [[ $side == start ]] || (( frames % 2 )); then
+                pad=",tpad=$side=1:${side}_mode=clone"
+                echo "LRF: cloning one frame at $side" >&2
+            fi
         fi
         printf 'fps=%s%s,trim=end_frame=%s' "$rate" "$pad" "$frames"
         return 0
@@ -522,10 +542,12 @@ make_proxy() (
     local proxy_name=${proxy_codec^^}
     [[ $proxy_codec == h264 ]] && proxy_name=H.264
     [[ $proxy_codec == prores ]] && proxy_name=ProRes
-    local scale="scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    local max_width=$((proxy_height * 16 / 9))
+    local scale="scale=w='min($max_width,iw)':h='min($proxy_height,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
     dir="${master%/*}/Proxy"
     destination="$dir/${master##*/}"
     if [[ -e "$destination" || -L "$destination" ]]; then
+        stage 'Skipped: proxy already exists'
         echo "Proxy skipped: $destination already exists"
         return 0
     fi
@@ -560,7 +582,8 @@ make_proxy() (
                 filter=$(duplication_filter "$master" "$lrf" "$ratio" "$rate" "$frames" "$fixed" "$check_alignment") || {
                     reason='LRF alignment could not be confirmed'; break
                 }
-                if [[ $proxy_codec == h264 && $dimensions == 1280x720 && $fixed == 1 && -w /dev/dri/renderD128 ]]; then
+                if [[ $hardware == true && $proxy_height == 720 && $proxy_codec == h264 &&
+                      $dimensions == 1280x720 && $fixed == 1 && -w /dev/dri/renderD128 ]]; then
                     backends=(vaapi cpu)
                 fi
                 for backend in "${backends[@]}"; do
@@ -612,7 +635,11 @@ if [[ $# -eq 0 ]]; then
     exit 1
 fi
 
-if [[ $progress == true && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v zenity >/dev/null; then
+if [[ $progress_lines == true ]]; then
+    # The GUI owns the isolated process group and reads only progress on stdout.
+    progress=true
+    exec 3>&1 1>&2
+elif [[ $progress == true && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v zenity >/dev/null; then
     # Give this batch its own process group, including FFmpeg and verification
     # pipelines, so cancellation never signals Nautilus or another batch.
     if [[ ${RESOLVE_SESSION_PID:-} != "$$" ]]; then
@@ -679,8 +706,10 @@ for input in "$@"; do
         if [[ $master_codec != copy ]] && ! matches_profile "$output" "$master_codec"; then
             report_failure "Existing MOV is not $master_codec — move it aside first"
         elif [[ -z "$proxy_mode" ]]; then
+            stage 'Skipped: master already exists'
             echo "Conversion skipped: $output already exists"
         elif [[ -f "$output" && -f "${output%/*}/Proxy/${output##*/}" ]]; then
+            stage 'Skipped: master and proxy already exist'
             echo "Master and proxy already exist: $output"
         elif [[ -f "$output" && ! -L "$output" ]] && verify_conversion "$input" "$output" "$master_codec"; then
             process_proxy "$output" "$input"
@@ -744,7 +773,7 @@ for input in "$@"; do
 done
 
 if [[ $progress == true ]]; then
-    if [[ -n ${last_error:-} ]]; then
+    if [[ $progress_lines == false && -n ${last_error:-} ]]; then
         printf '# Last error: %s\n' "$last_error" >&3
         sleep 3
     fi

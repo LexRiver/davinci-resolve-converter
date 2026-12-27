@@ -21,7 +21,11 @@ if ./deploy.sh --edition invalid; then exit 1; fi
 [[ -f "$scripts/$old" && ! -e "$HOME/.local/bin/resize-jpg" ]]
 ./deploy.sh --edition free --with-jpeg --dry-run
 [[ $("$HOME/.local/bin/resolve-convert" --show-settings) == 'free dnxhr-sq dnxhr-lb' ]]
-./deploy.sh --edition studio
+./install.sh --edition both
+[[ -x "$scripts/Free - Convert MP4 to MOV" && ! -e "$HOME/.local/bin/resolve-convert-gui" ]]
+[[ $("$HOME/.local/bin/resolve-convert" --show-settings) == 'both auto auto' ]]
+./install.sh --edition studio
+[[ ! -e "$scripts/Free - Convert MP4 to MOV" ]]
 [[ -s "$HOME/.local/share/resolve-convert/retired/Resize JPG (Custom %)" ]]
 [[ ! -e "$scripts/$old" && -s "$HOME/.local/share/resolve-convert/retired/$old" ]]
 [[ -x "$HOME/.local/bin/resolve-convert" && ! -e "$HOME/.local/bin/resize-jpg" ]]
@@ -152,6 +156,14 @@ done
 cp start.LRF shifted.LRF
 "$scripts/Convert MP4 to MOV and generate Proxy" shifted.mp4
 [[ $(probe Proxy/shifted.mov v:0 width,nb_frames) == 160,121 ]]
+# Same two-label discrepancy but the master frame count is exactly twice the LRF.
+ffmpeg -v error -i shifted.mp4 -frames:v 120 -c:v libx264 -crf 12 -timecode 01:02:03:02 even.mp4
+cp start.LRF even.LRF
+resolve-convert --progress-lines --no-hardware --auto-proxy -- even.mp4 > even.log
+[[ $(probe Proxy/even.mov v:0 width,nb_frames) == 160,120 ]]
+grep -q '^# .*LRF H.264 proxy' even.log
+grep -qx 100 even.log
+if grep -qvE '^(# |[0-9]+$)' even.log; then exit 1; fi
 # Still images give no evidence for choosing which end to pad.
 ffmpeg -v error -f lavfi -i color=size=320x180:rate=60 -frames:v 121 -c:v libx264 still.mp4
 ffmpeg -v error -f lavfi -i color=size=160x90:rate=30 -frames:v 60 -c:v libx264 -f mp4 still.LRF

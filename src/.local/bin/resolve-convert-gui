@@ -1,0 +1,520 @@
+#!/usr/bin/python3
+"""GTK front end for the sibling resolve-convert command."""
+
+import html
+import json
+import os
+import selectors
+import signal
+import subprocess
+import sys
+import threading
+from fractions import Fraction
+from itertools import product
+from pathlib import Path
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+CLI = Path(__file__).resolve().with_name('resolve-convert')
+CONFIG = Path(GLib.get_user_config_dir()) / 'resolve-convert' / 'gui.json'
+EDITIONS = {'studio': 'Studio', 'free': 'Free'}
+MASTERS = {'auto': 'Automatic', 'copy': 'Copy video', 'dnxhr-sq': 'DNxHR SQ',
+           'dnxhr-hq': 'DNxHR HQ', 'dnxhr-hqx': 'DNxHR HQX'}
+PROXIES = {'auto': 'Automatic', 'h264': 'H.264', 'prores': 'ProRes Proxy',
+           'dnxhr-lb': 'DNxHR LB'}
+MODES = {'auto': 'Prefer LRF', 'master': 'From master', 'none': 'No proxy'}
+HEIGHTS = {'720': '720p', '540': '540p', '360': '360p'}
+
+
+def background(target, *args):
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
+def load_settings():
+    values = {}
+    errors = []
+    try:
+        result = subprocess.run([CLI, '--show-settings'], capture_output=True,
+                                text=True, timeout=5, check=True)
+        edition, codec, proxy = result.stdout.split()
+        values.update(edition='studio' if edition == 'both' else edition,
+                      codec=codec, proxy_codec=proxy)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        errors.append(f'Cannot read installed defaults: {exc}')
+    try:
+        saved = json.loads(CONFIG.read_text())
+        if not isinstance(saved, dict):
+            raise ValueError('expected a JSON object')
+        values.update(saved)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        errors.append(f'Cannot read preferences: {exc}')
+    return values, errors
+
+
+def save_settings(values):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    GLib.file_set_contents(str(CONFIG), json.dumps(values, indent=2).encode())
+
+
+def command(path, settings):
+    args = [str(CLI), '--progress-lines', '--edition', settings['edition'],
+            '--codec', settings['codec'], '--proxy-codec', settings['proxy_codec'],
+            '--proxy-height', settings['height']]
+    if not settings['hardware']:
+        args.append('--no-hardware')
+    if path.suffix.lower() == '.mov':
+        args.append('--proxy-only')
+    elif settings['mode'] != 'none':
+        args.append(f"--{settings['mode']}-proxy")
+    return args + ['--', str(path)]
+
+
+def media_info(path):
+    parts = []
+    if path.suffix.lower() == '.mov':
+        parts.append('Proxy only')
+    else:
+        sidecars = (path.with_suffix('.' + ''.join(ext)) for ext in product('Ll', 'Rr', 'Ff'))
+        found = any(p.is_file() and not p.is_symlink() for p in sidecars)
+        parts.append('LRF found' if found else 'No LRF')
+    try:
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+             'stream=codec_name,width,height,avg_frame_rate:format=duration',
+             '-of', 'json', str(path)], capture_output=True, text=True,
+            errors='replace', timeout=15, check=True)
+        data = json.loads(result.stdout)
+        video = data['streams'][0]
+        parts.extend([video['codec_name'].upper(), f"{video['width']}×{video['height']}"])
+        rate = video.get('avg_frame_rate')
+        if rate and rate != '0/0':
+            parts.append(f'{float(Fraction(rate)):.6g} fps')
+        if 'duration' in data.get('format', {}):
+            minutes, seconds = divmod(round(float(data['format']['duration'])), 60)
+            parts.append(f'{minutes}:{seconds:02}')
+    except (OSError, ValueError, IndexError, KeyError, ArithmeticError, subprocess.SubprocessError):
+        parts.append('Media info unavailable')
+    return '  ·  '.join(parts)
+
+
+def convert(args, cancelled, progress):
+    """Only this worker signals or reaps its session leader, never the GTK thread."""
+    with subprocess.Popen(args, start_new_session=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc, \
+            selectors.DefaultSelector() as streams:
+        streams.register(proc.stdout, selectors.EVENT_READ)
+        streams.register(proc.stderr, selectors.EVENT_READ)
+        pending = log = b''
+        stopping = False
+        # Drain both pipes before reaping: the process group ID cannot be reused.
+        while streams.get_map() or proc.poll() is None:
+            if cancelled.is_set() and not stopping:
+                stopping = True
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            for key, _ in streams.select(0.1):
+                chunk = os.read(key.fd, 16384)
+                if not chunk:
+                    streams.unregister(key.fileobj)
+                elif key.fileobj is proc.stderr:
+                    log = (log + chunk)[-16384:]
+                else:
+                    *lines, pending = (pending + chunk).split(b'\n')
+                    for line in lines:
+                        progress(line.decode(errors='replace').strip())
+        if proc.returncode and not stopping:
+            return log.decode(errors='replace').strip() or f'Converter exited with status {proc.returncode}'
+    return ''
+
+
+class Choice(Adw.ComboRow):
+    __gtype_name__ = 'ResolveConverterChoice'
+    def __init__(self, title, choices):
+        super().__init__(title=title)
+        self.populate(choices)
+
+    def populate(self, choices, value=None):
+        self.keys = list(choices)
+        self.set_model(Gtk.StringList.new(list(choices.values())))
+        self.select(value)
+
+    def select(self, value):
+        self.set_selected(self.keys.index(value) if value in self.keys else 0)
+
+    @property
+    def value(self):
+        return self.keys[self.get_selected()]
+
+
+class Window(Adw.ApplicationWindow):
+    __gtype_name__ = 'ResolveConverterWindow'
+    def __init__(self, app):
+        super().__init__(application=app, title='Resolve Converter',
+                         default_width=980, default_height=620)
+        self.rows = {}
+        self.ready = self.running = self.closing = False
+        self.scans = 0
+        self.cancelled = threading.Event()
+        self.overlay = Adw.ToastOverlay()
+        self.set_content(self.overlay)
+        view = Adw.ToolbarView()
+        self.overlay.set_child(view)
+        header = Adw.HeaderBar()
+        view.add_top_bar(header)
+        self.add_files = Gtk.Button(label='Add Files…')
+        self.add_folder = Gtk.Button(icon_name='folder-new-symbolic', tooltip_text='Add Folder…')
+        self.clear = Gtk.Button(label='Clear')
+        self.add_files.connect('clicked', lambda *_: self.choose(False))
+        self.add_folder.connect('clicked', lambda *_: self.choose(True))
+        self.clear.connect('clicked', self.clear_queue)
+        header.pack_start(self.add_files)
+        header.pack_start(self.add_folder)
+        header.pack_end(self.clear)
+
+        body = Gtk.Box(spacing=20, margin_top=12, margin_bottom=16,
+                       margin_start=20, margin_end=20)
+        view.set_content(body)
+        queue = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True,
+                        width_request=280)
+        body.append(queue)
+        self.count = Gtk.Label(xalign=0, css_classes=['heading'])
+        queue.append(self.count)
+        self.stack = Gtk.Stack(vexpand=True)
+        queue.append(self.stack)
+        self.stack.add_named(Adw.StatusPage(icon_name='video-x-generic-symbolic',
+                             title='Drop videos here', description='Add MP4 files to create MOV masters.\nMOV files always create proxies only.'), 'empty')
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE,
+                                   css_classes=['boxed-list'], valign=Gtk.Align.START)
+        scroll = Gtk.ScrolledWindow(child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.stack.add_named(scroll, 'files')
+        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        target.connect('drop', self.drop)
+        self.add_controller(target)
+
+        self.options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        body.append(Gtk.ScrolledWindow(child=self.options, min_content_width=320,
+                                       hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.edition = Choice('Edition', EDITIONS)
+        self.codec = Choice('Master codec', MASTERS)
+        self.mode = Choice('MP4 proxy', MODES)
+        self.proxy_codec = Choice('Proxy codec', PROXIES)
+        self.height = Choice('Resolution', HEIGHTS)
+        self.hardware = Adw.SwitchRow(title='Hardware acceleration', active=True)
+        self.hardware.set_subtitle('Use when available')
+        master = Adw.PreferencesGroup(title='DaVinci Resolve')
+        proxy = Adw.PreferencesGroup(title='Proxies', description='Prefer LRF uses the master if no compatible sidecar is available.')
+        self.options.append(master)
+        self.options.append(proxy)
+        master.add(self.edition)
+        master.add(self.codec)
+        for row in (self.mode, self.proxy_codec, self.height, self.hardware):
+            proxy.add(row)
+        self.edition.connect('notify::selected', self.update_codecs)
+        self.mode.connect('notify::selected', self.refresh)
+
+        footer = Gtk.Box(spacing=12, margin_start=20, margin_end=20,
+                         margin_top=10, margin_bottom=14)
+        view.add_bottom_bar(footer)
+        meter = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True,
+                        valign=Gtk.Align.CENTER)
+        footer.append(meter)
+        self.status = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.bar = Gtk.ProgressBar(show_text=True)
+        self.space = Gtk.Label(xalign=0, css_classes=['dim-label'], visible=False)
+        meter.append(self.status)
+        meter.append(self.space)
+        meter.append(self.bar)
+        self.start_button = Gtk.Button(label='Convert', css_classes=['suggested-action', 'pill'])
+        self.cancel_button = Gtk.Button(label='Cancel', css_classes=['destructive-action', 'pill'])
+        self.start_button.connect('clicked', self.start)
+        self.cancel_button.connect('clicked', self.cancel)
+        footer.append(self.start_button)
+        footer.append(self.cancel_button)
+        self.connect('close-request', self.close_requested)
+        self.refresh()
+        background(lambda: GLib.idle_add(self.restore, *load_settings()))
+
+    def toast(self, text):
+        self.overlay.add_toast(Adw.Toast(title=GLib.markup_escape_text(text)))
+
+    def restore(self, values, errors):
+        self.edition.select(values.get('edition'))
+        self.codec.select(values.get('codec'))
+        self.mode.select(values.get('mode'))
+        self.proxy_codec.select(values.get('proxy_codec'))
+        self.height.select(str(values.get('height', '720')))
+        self.hardware.set_active(values.get('hardware') is not False)
+        self.ready = True
+        self.refresh()
+        for error in errors:
+            self.toast(error)
+
+    def settings(self):
+        return dict(edition=self.edition.value, codec=self.codec.value, mode=self.mode.value,
+                    proxy_codec=self.proxy_codec.value, height=self.height.value,
+                    hardware=self.hardware.get_active())
+
+    def update_codecs(self, *_):
+        free = self.edition.value == 'free'
+        for row, choices, restricted in ((self.codec, MASTERS, 'copy'),
+                                          (self.proxy_codec, PROXIES, 'h264')):
+            row.populate({k: v for k, v in choices.items() if not free or k != restricted}, row.value)
+
+    def refresh(self, *_):
+        count = len(self.rows)
+        self.count.set_label(f'Queue · {count}' + ('  ·  Scanning…' if self.scans else ''))
+        self.stack.set_visible_child_name('files' if count else 'empty')
+        self.options.set_sensitive(self.ready and not self.running)
+        self.listbox.set_sensitive(not self.running)
+        self.clear.set_sensitive(bool(count) and not self.running and not self.scans)
+        self.add_files.set_sensitive(not self.running)
+        self.add_folder.set_sensitive(not self.running)
+        self.start_button.set_visible(not self.running)
+        self.start_button.set_sensitive(bool(count) and self.ready and not self.scans)
+        self.cancel_button.set_visible(self.running)
+        self.bar.set_visible(self.running)
+        if not self.running:
+            self.space.set_visible(False)
+        formats = {p.suffix.lower() for p in self.rows}
+        self.codec.set_sensitive(formats != {'.mov'})
+        self.mode.set_sensitive(formats != {'.mov'})
+        for row in (self.proxy_codec, self.height, self.hardware):
+            row.set_sensitive(self.mode.value != 'none' or '.mov' in formats)
+        if not self.running:
+            outputs = []
+            if '.mp4' in formats:
+                outputs.append('Masters beside originals')
+            if '.mov' in formats or (count and self.mode.value != 'none'):
+                outputs.append('Proxies in Proxy/')
+            self.status.set_label(' · '.join(outputs) or 'Add files or a folder to begin')
+
+    def choose(self, folder):
+        dialog = Gtk.FileDialog(title='Add Folder' if folder else 'Add Files')
+        if folder:
+            dialog.select_folder(self, None, self.chosen, True)
+        else:
+            videos = Gtk.FileFilter(name='MP4 and MOV videos')
+            videos.add_suffix('mp4')
+            videos.add_suffix('mov')
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(videos)
+            dialog.set_filters(filters)
+            dialog.set_default_filter(videos)
+            dialog.open_multiple(self, None, self.chosen, False)
+
+    def chosen(self, dialog, result, folder):
+        try:
+            files = [dialog.select_folder_finish(result)] if folder else dialog.open_multiple_finish(result)
+            self.add_paths(f.get_path() for f in files)
+        except GLib.Error as exc:
+            if not exc.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                self.toast(str(exc))
+
+    def drop(self, target, value, x, y):
+        if self.running:
+            return False
+        self.add_paths(f.get_path() for f in value.get_files())
+        return True
+
+    def add_paths(self, paths):
+        if self.running:
+            self.toast('Wait for conversion to finish before adding files')
+            return
+        self.scans += 1
+        self.refresh()
+        background(self.scan, list(paths))
+
+    def scan(self, paths):
+        files = []
+        for name in paths:
+            if not name:
+                continue
+            path = Path(name).absolute()
+            try:
+                candidates = sorted(path.iterdir()) if path.is_dir() else [path]
+                for item in candidates:
+                    if item.suffix.lower() in ('.mp4', '.mov') and not item.is_symlink() and item.is_file():
+                        files.append(item)
+            except OSError as exc:
+                GLib.idle_add(self.toast, str(exc))
+        GLib.idle_add(self.enqueue, files)
+
+    def enqueue(self, files):
+        self.scans -= 1
+        added = []
+        for path in files:
+            if path in self.rows:
+                continue
+            row = Adw.ActionRow(title=path.name, subtitle='Reading media…', use_markup=False,
+                                title_lines=1, subtitle_lines=2, tooltip_text=str(path))
+            remove = Gtk.Button(icon_name='list-remove-symbolic', tooltip_text='Remove',
+                                valign=Gtk.Align.CENTER, css_classes=['flat'])
+            remove.connect('clicked', self.remove, path)
+            row.result = Gtk.Image(visible=False)
+            row.add_suffix(row.result)
+            row.add_suffix(remove)
+            self.rows[path] = row
+            self.listbox.append(row)
+            added.append((path, row))
+        self.refresh()
+        if added:
+            background(self.probe, added)
+        else:
+            self.toast('No new local MP4 or MOV files found')
+
+    def probe(self, added):
+        for path, row in added:
+            if self.rows.get(path) is row:
+                GLib.idle_add(row.set_subtitle, media_info(path))
+
+    def remove(self, button, path):
+        self.listbox.remove(self.rows.pop(path))
+        self.refresh()
+
+    def clear_queue(self, *_):
+        self.rows.clear()
+        self.listbox.remove_all()
+        self.refresh()
+
+    def start(self, *_):
+        if self.running or not self.ready or not self.rows or self.scans:
+            return
+        self.running = True
+        self.cancelled.clear()
+        self.cancel_button.set_sensitive(True)
+        self.bar.set_fraction(0)
+        for row in self.rows.values():
+            row.result.set_visible(False)
+        self.status.set_label('Preparing…')
+        self.refresh()
+        background(self.run_queue, list(self.rows), self.settings())
+
+    def save(self, settings):
+        try:
+            save_settings(settings)
+        except (GLib.Error, OSError) as exc:
+            GLib.idle_add(self.toast, f'Cannot save preferences: {exc}')
+
+    def run_queue(self, paths, settings):
+        self.save(settings)
+        errors = []
+        completed = skipped = 0
+        for index, path in enumerate(paths, 1):
+            if self.cancelled.is_set():
+                break
+            prefix = f'{index}/{len(paths)} · {path.name}'
+            GLib.idle_add(self.progress, prefix, '0')
+            GLib.idle_add(self.progress, prefix, '# Preparing…')
+            skipped_reason = ''
+
+            def update(line):
+                nonlocal skipped_reason
+                if line.startswith('# ') and ' — Skipped: ' in line:
+                    skipped_reason = line.rsplit(' — ', 1)[-1]
+                GLib.idle_add(self.progress, prefix, line)
+
+            try:
+                error = convert(command(path, settings), self.cancelled, update)
+            except OSError as exc:
+                GLib.idle_add(self.mark_result, path, str(exc))
+                errors.append(f'{path.name}: {exc}')
+                break
+            if self.cancelled.is_set():
+                break
+            GLib.idle_add(self.mark_result, path, error, skipped_reason)
+            if error:
+                errors.append(f'{path.name}\n{error}')
+            elif skipped_reason:
+                skipped += 1
+            else:
+                completed += 1
+        GLib.idle_add(self.finished, completed, skipped, errors)
+
+    def mark_result(self, path, error, skipped_reason=''):
+        icon = self.rows[path].result
+        name = 'media-skip-forward-symbolic' if skipped_reason else 'emblem-ok-symbolic'
+        icon.set_from_icon_name('dialog-error-symbolic' if error else name)
+        icon.set_tooltip_text(error or skipped_reason or 'Completed')
+        icon.set_visible(True)
+
+    def progress(self, prefix, line):
+        if self.cancelled.is_set():
+            return
+        if line.startswith('# '):
+            stage = html.unescape(line[2:])
+            if stage.startswith('Estimated master:'):
+                self.space.set_label(stage)
+                self.space.set_visible(True)
+                return
+            if stage == 'Preparing…':
+                self.space.set_visible(False)
+            if stage.startswith('1/1 — '):
+                stage = stage.split(' — ', 2)[-1]
+            self.status.set_label(f'{prefix} · {stage}')
+        elif line.isascii() and line.isdigit() and len(line) <= 3:
+            self.bar.set_fraction(min(100, int(line)) / 100)
+
+    def cancel(self, *_):
+        self.cancelled.set()
+        self.cancel_button.set_sensitive(False)
+        self.status.set_label('Cancelling…')
+
+    def finished(self, completed, skipped, errors):
+        self.running = False
+        if self.closing:
+            self.destroy()
+            return
+        self.refresh()
+        summary = f'{completed} completed · {skipped} skipped · {len(errors)} failed'
+        self.status.set_label(('Cancelled · ' if self.cancelled.is_set() else '') + summary)
+        if errors:
+            dialog = Adw.AlertDialog(heading='Conversion failed', body=summary)
+            details = Gtk.Label(label='\n\n'.join(errors), selectable=True, wrap=True,
+                                wrap_mode=Pango.WrapMode.WORD_CHAR, xalign=0, yalign=0)
+            dialog.set_extra_child(Gtk.ScrolledWindow(child=details, min_content_height=200,
+                                                       hscrollbar_policy=Gtk.PolicyType.NEVER))
+            dialog.add_response('close', 'Close')
+            dialog.present(self)
+
+    def close_requested(self, *_):
+        if not self.closing:
+            self.closing = True
+            if self.running:
+                self.cancel()
+            elif self.ready:
+                self.set_sensitive(False)
+                background(self.save_and_close, self.settings())
+            else:
+                return False
+        return True
+
+    def save_and_close(self, settings):
+        self.save(settings)
+        GLib.idle_add(self.destroy)
+
+
+class Application(Adw.Application):
+    __gtype_name__ = 'ResolveConverterApplication'
+    def __init__(self):
+        super().__init__(application_id='io.github.LexRiver.ResolveConverter',
+                         flags=Gio.ApplicationFlags.HANDLES_OPEN)
+
+    def do_activate(self):
+        window = self.get_active_window() or Window(self)
+        window.present()
+
+    def do_open(self, files, n_files, hint):
+        self.activate()
+        self.get_active_window().add_paths(f.get_path() for f in files)
+
+
+if __name__ == '__main__':
+    sys.exit(Application().run(sys.argv))
