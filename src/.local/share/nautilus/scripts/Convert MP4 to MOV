@@ -1,2 +1,2 @@
 #!/usr/bin/env bash
-exec "$HOME/.local/bin/resolve-convert" --progress -- "$@"
+exec "$HOME/.local/bin/resolve-menu" convert -- "$@"

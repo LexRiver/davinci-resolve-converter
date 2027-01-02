@@ -24,6 +24,6 @@ jobs:
         run: ./smoke-test.sh
       - name: Install optional GUI dependencies
         run: |
-          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 desktop-file-utils xvfb xauth
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 desktop-file-utils dbus-daemon xvfb xauth
       - name: Test desktop installation and GTK conversion queue
         run: xvfb-run -a /usr/bin/python3 gui-smoke-test.py

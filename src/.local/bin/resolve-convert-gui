@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+from collections import deque
 from fractions import Fraction
 from itertools import product
 from pathlib import Path
@@ -75,11 +76,24 @@ def command(path, settings):
     return args + ['--', str(path)]
 
 
+ACTIONS = {'convert': 'MOV', 'auto-proxy': 'MOV + proxy (prefer LRF)',
+           'master-proxy': 'MOV + proxy from master', 'proxy-only': 'Proxy from MOV',
+           'export': 'Export MP4'}
+
+
+def menu_command(action, edition, codec, proxy):
+    if action == 'export':
+        return ACTIONS[action], [str(CLI.with_name('resolve-export')), '--progress-lines']
+    args = [str(CLI), '--progress-lines', '--edition', edition,
+            '--codec', codec, '--proxy-codec', proxy]
+    if action != 'convert':
+        args.append('--' + action)
+    return f'{EDITIONS[edition]} · {ACTIONS[action]}', args
+
+
 def media_info(path):
     parts = []
-    if path.suffix.lower() == '.mov':
-        parts.append('Proxy only')
-    else:
+    if path.suffix.lower() != '.mov':
         sidecars = (path.with_suffix('.' + ''.join(ext)) for ext in product('Ll', 'Rr', 'Ff'))
         found = any(p.is_file() and not p.is_symlink() for p in sidecars)
         parts.append('LRF found' if found else 'No LRF')
@@ -159,7 +173,10 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title='Resolve Converter',
                          default_width=980, default_height=620)
+        # Only manually staged rows belong to the Convert button.
         self.rows = {}
+        self.menu_rows = set()
+        self.pending = deque()
         self.ready = self.running = self.closing = False
         self.scans = 0
         self.cancelled = threading.Event()
@@ -269,16 +286,14 @@ class Window(Adw.ApplicationWindow):
             row.populate({k: v for k, v in choices.items() if not free or k != restricted}, row.value)
 
     def refresh(self, *_):
-        count = len(self.rows)
+        count = len(self.rows) + len(self.menu_rows)
         self.count.set_label(f'Queue · {count}' + ('  ·  Scanning…' if self.scans else ''))
         self.stack.set_visible_child_name('files' if count else 'empty')
         self.options.set_sensitive(self.ready and not self.running)
         self.listbox.set_sensitive(not self.running)
         self.clear.set_sensitive(bool(count) and not self.running and not self.scans)
-        self.add_files.set_sensitive(not self.running)
-        self.add_folder.set_sensitive(not self.running)
         self.start_button.set_visible(not self.running)
-        self.start_button.set_sensitive(bool(count) and self.ready and not self.scans)
+        self.start_button.set_sensitive(bool(self.rows) and self.ready and not self.scans)
         self.cancel_button.set_visible(self.running)
         self.bar.set_visible(self.running)
         if not self.running:
@@ -288,11 +303,11 @@ class Window(Adw.ApplicationWindow):
         self.mode.set_sensitive(formats != {'.mov'})
         for row in (self.proxy_codec, self.height, self.hardware):
             row.set_sensitive(self.mode.value != 'none' or '.mov' in formats)
-        if not self.running:
+        if not self.running and (self.rows or not self.menu_rows):
             outputs = []
             if '.mp4' in formats:
                 outputs.append('Masters beside originals')
-            if '.mov' in formats or (count and self.mode.value != 'none'):
+            if '.mov' in formats or (formats and self.mode.value != 'none'):
                 outputs.append('Proxies in Proxy/')
             self.status.set_label(' · '.join(outputs) or 'Add files or a folder to begin')
 
@@ -319,15 +334,10 @@ class Window(Adw.ApplicationWindow):
                 self.toast(str(exc))
 
     def drop(self, target, value, x, y):
-        if self.running:
-            return False
         self.add_paths(f.get_path() for f in value.get_files())
         return True
 
     def add_paths(self, paths):
-        if self.running:
-            self.toast('Wait for conversion to finish before adding files')
-            return
         self.scans += 1
         self.refresh()
         background(self.scan, list(paths))
@@ -353,49 +363,80 @@ class Window(Adw.ApplicationWindow):
         for path in files:
             if path in self.rows:
                 continue
-            row = Adw.ActionRow(title=path.name, subtitle='Reading media…', use_markup=False,
-                                title_lines=1, subtitle_lines=2, tooltip_text=str(path))
-            remove = Gtk.Button(icon_name='list-remove-symbolic', tooltip_text='Remove',
-                                valign=Gtk.Align.CENTER, css_classes=['flat'])
-            remove.connect('clicked', self.remove, path)
-            row.result = Gtk.Image(visible=False)
-            row.add_suffix(row.result)
-            row.add_suffix(remove)
+            label = 'Proxy only' if path.suffix.lower() == '.mov' else 'Manual'
+            row = self.add_row(path, label)
             self.rows[path] = row
-            self.listbox.append(row)
-            added.append((path, row))
+            added.append((path, row, label))
         self.refresh()
         if added:
             background(self.probe, added)
         else:
             self.toast('No new local MP4 or MOV files found')
 
-    def probe(self, added):
-        for path, row in added:
-            if self.rows.get(path) is row:
-                GLib.idle_add(row.set_subtitle, media_info(path))
+    def add_row(self, path, label):
+        row = Adw.ActionRow(title=path.name, subtitle=label, use_markup=False,
+                            title_lines=1, subtitle_lines=2, tooltip_text=str(path))
+        remove = Gtk.Button(icon_name='list-remove-symbolic', tooltip_text='Remove',
+                            valign=Gtk.Align.CENTER, css_classes=['flat'])
+        remove.connect('clicked', self.remove, path, row)
+        row.result = Gtk.Image(visible=False)
+        row.add_suffix(row.result)
+        row.add_suffix(remove)
+        self.listbox.append(row)
+        return row
 
-    def remove(self, button, path):
-        self.listbox.remove(self.rows.pop(path))
+    def probe(self, added):
+        for path, row, label in added:
+            GLib.idle_add(row.set_subtitle, f'{label} · {media_info(path)}')
+
+    def remove(self, button, path, row):
+        if row in self.menu_rows:
+            self.menu_rows.remove(row)
+        else:
+            del self.rows[path]
+        self.listbox.remove(row)
         self.refresh()
 
     def clear_queue(self, *_):
         self.rows.clear()
+        self.menu_rows.clear()
         self.listbox.remove_all()
         self.refresh()
 
     def start(self, *_):
         if self.running or not self.ready or not self.rows or self.scans:
             return
-        self.running = True
-        self.cancelled.clear()
-        self.cancel_button.set_sensitive(True)
-        self.bar.set_fraction(0)
-        for row in self.rows.values():
+        settings = self.settings()
+        background(self.save, settings)
+        for path, row in self.rows.items():
             row.result.set_visible(False)
-        self.status.set_label('Preparing…')
-        self.refresh()
-        background(self.run_queue, list(self.rows), self.settings())
+            self.pending.append((row, command(path, settings)))
+        self.dispatch()
+
+    def submit(self, paths, action, edition, codec, proxy):
+        if self.closing or (self.running and self.cancelled.is_set()):
+            self.toast('Queue is stopping. Please submit again after cancellation.')
+            return 1
+        suffix = '.mov' if action in ('export', 'proxy-only') else '.mp4'
+        label, args = menu_command(action, edition, codec, proxy)
+        added = []
+        for path in dict.fromkeys(paths):
+            if path.suffix.lower() != suffix:
+                continue
+            row = self.add_row(path, label)
+            self.menu_rows.add(row)
+            self.pending.append((row, args + ['--', str(path)]))
+            added.append((path, row, label))
+        if not added:
+            self.toast(f'Select local {suffix} files for this action')
+            return 1
+        background(self.probe, added)
+        if self.running:
+            self.refresh()
+            self.show_stage()
+        else:
+            self.dispatch()
+        return 0
 
     def save(self, settings):
         try:
@@ -403,49 +444,68 @@ class Window(Adw.ApplicationWindow):
         except (GLib.Error, OSError) as exc:
             GLib.idle_add(self.toast, f'Cannot save preferences: {exc}')
 
-    def run_queue(self, paths, settings):
-        self.save(settings)
-        errors = []
-        completed = skipped = 0
-        for index, path in enumerate(paths, 1):
-            if self.cancelled.is_set():
-                break
-            prefix = f'{index}/{len(paths)} · {path.name}'
-            GLib.idle_add(self.progress, prefix, '0')
-            GLib.idle_add(self.progress, prefix, '# Preparing…')
-            skipped_reason = ''
+    def dispatch(self):
+        # GTK owns the FIFO. Only launch a worker after the previous one has reaped its child.
+        if not self.running:
+            self.running = True
+            self.cancelled.clear()
+            self.cancel_button.set_sensitive(True)
+            self.completed = self.skipped = self.index = 0
+            self.errors = []
+        self.active, args = self.pending.popleft()
+        self.index += 1
+        self.refresh()
+        self.bar.set_fraction(0)
+        self.progress('# Preparing…')
+        background(self.run_job, args)
 
-            def update(line):
-                nonlocal skipped_reason
-                if line.startswith('# ') and ' — Skipped: ' in line:
-                    skipped_reason = line.rsplit(' — ', 1)[-1]
-                GLib.idle_add(self.progress, prefix, line)
+    def run_job(self, args):
+        skipped_reason = ''
 
-            try:
-                error = convert(command(path, settings), self.cancelled, update)
-            except OSError as exc:
-                GLib.idle_add(self.mark_result, path, str(exc))
-                errors.append(f'{path.name}: {exc}')
-                break
-            if self.cancelled.is_set():
-                break
-            GLib.idle_add(self.mark_result, path, error, skipped_reason)
+        def update(line):
+            nonlocal skipped_reason
+            if line.startswith('# ') and ' — Skipped: ' in line:
+                skipped_reason = line.rsplit(' — ', 1)[-1]
+            GLib.idle_add(self.progress, line)
+
+        try:
+            error = convert(args, self.cancelled, update)
+        except OSError as exc:
+            error = str(exc)
+        GLib.idle_add(self.job_done, error, skipped_reason)
+
+    def job_done(self, error, skipped_reason):
+        if self.cancelled.is_set():
+            for row in [self.active, *(row for row, _ in self.pending)]:
+                row.result.set_from_icon_name('process-stop-symbolic')
+                row.result.set_tooltip_text('Cancelled')
+                row.result.set_visible(True)
+            self.pending.clear()
+        else:
+            self.mark_result(error, skipped_reason)
             if error:
-                errors.append(f'{path.name}\n{error}')
+                self.errors.append(f'{self.active.get_title()}\n{error}')
             elif skipped_reason:
-                skipped += 1
+                self.skipped += 1
             else:
-                completed += 1
-        GLib.idle_add(self.finished, completed, skipped, errors)
+                self.completed += 1
+        if self.pending:
+            self.dispatch()
+        else:
+            self.finished(self.completed, self.skipped, self.errors)
 
-    def mark_result(self, path, error, skipped_reason=''):
-        icon = self.rows[path].result
+    def mark_result(self, error, skipped_reason):
+        icon = self.active.result
         name = 'media-skip-forward-symbolic' if skipped_reason else 'emblem-ok-symbolic'
         icon.set_from_icon_name('dialog-error-symbolic' if error else name)
         icon.set_tooltip_text(error or skipped_reason or 'Completed')
         icon.set_visible(True)
 
-    def progress(self, prefix, line):
+    def show_stage(self):
+        total = self.index + len(self.pending)
+        self.status.set_label(f'{self.index}/{total} · {self.active.get_title()} · {self.stage}')
+
+    def progress(self, line):
         if self.cancelled.is_set():
             return
         if line.startswith('# '):
@@ -458,7 +518,8 @@ class Window(Adw.ApplicationWindow):
                 self.space.set_visible(False)
             if stage.startswith('1/1 — '):
                 stage = stage.split(' — ', 2)[-1]
-            self.status.set_label(f'{prefix} · {stage}')
+            self.stage = stage
+            self.show_stage()
         elif line.isascii() and line.isdigit() and len(line) <= 3:
             self.bar.set_fraction(min(100, int(line)) / 100)
 
@@ -505,15 +566,38 @@ class Application(Adw.Application):
     __gtype_name__ = 'ResolveConverterApplication'
     def __init__(self):
         super().__init__(application_id='io.github.LexRiver.ResolveConverter',
-                         flags=Gio.ApplicationFlags.HANDLES_OPEN)
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
 
     def do_activate(self):
         window = self.get_active_window() or Window(self)
         window.present()
 
-    def do_open(self, files, n_files, hint):
+    def do_command_line(self, request):
+        args = request.get_arguments()[1:]
+        menu = args[:1] == ['--enqueue']
+        if menu:
+            if len(args) < 6:
+                return 2
+            action, edition, codec, proxy = args[1:5]
+            if edition == 'both':
+                edition = 'studio'
+            if (action not in ACTIONS or edition not in EDITIONS or
+                    codec not in MASTERS or proxy not in PROXIES):
+                return 2
+            args = args[5:]
+        # GLib may already have stripped the option separator.
+        if args[:1] == ['--']:
+            args = args[1:]
+        # Relative paths belong to the sending Nautilus process, not this window.
+        paths = [Path(name) for arg in args
+                 if (name := request.create_file_for_arg(arg).get_path())]
         self.activate()
-        self.get_active_window().add_paths(f.get_path() for f in files)
+        window = self.get_active_window()
+        if menu:
+            return window.submit(paths, action, edition, codec, proxy)
+        if paths:
+            window.add_paths(paths)
+        return 0
 
 
 if __name__ == '__main__':

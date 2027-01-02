@@ -1,2 +1,2 @@
 #!/usr/bin/env bash
-exec "$HOME/.local/bin/resolve-export" -- "$@"
+exec "$HOME/.local/bin/resolve-menu" export -- "$@"

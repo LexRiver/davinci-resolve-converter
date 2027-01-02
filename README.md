@@ -148,7 +148,11 @@ Select one or more local files in a writable folder, right-click and choose **Sc
 - **Generate Proxy from MOV** — generate a proxy without converting the master again.
 - **Convert MOV to MP4** — export H.264/AAC for sharing.
 
-The MP4-to-MOV and proxy actions display the filename, current step, percentage, and estimated `HH:MM:SS` remaining **for that step**. **Cancel**, Escape or closing the window stops the current operation and the rest of the batch. Unfinished temporary outputs are removed; originals and completed files are kept. Without Zenity or a graphical display, conversion runs without a dialog.
+**With the GTK app** (`./install.sh --edition both --gui`), a video shortcut opens Resolve Converter and starts immediately. More right-click actions join the same window in submission order, one file at a time. This uses the desktop session D-Bus. Each job keeps its shortcut action and installed codec defaults, independent of the manual controls. **Convert** only processes manually added files; new shortcuts never start those files or replay completed jobs.
+
+The progress bar follows the current file. MP4-to-MOV and proxy jobs also show estimated `HH:MM:SS` remaining **for the current step** when available. **Cancel** or closing the window stops the active job and cancels pending jobs. Unfinished temporary outputs are removed; originals and completed files are kept. The queue is not saved when the window closes.
+
+**Without the GTK app**, MP4-to-MOV and proxy shortcuts use individual Zenity progress dialogs (Cancel or Escape stops that batch). MOV-to-MP4 uses optional desktop notifications. Without a graphical display the scripts run directly.
 
 ## Using the output in Resolve
 
@@ -206,7 +210,7 @@ To uninstall, preview the paths with `./install.sh --dry-run` using the same ins
 
 `./smoke-test.sh` installs to a temporary home, generates synthetic footage and simulates the dialog. It requires Python 3 and ImageMagick in addition to the video tools, but not Resolve, private recordings, a GPU or a desktop session.
 
-The optional GUI test requires GTK dependencies, `desktop-file-utils`, `xvfb` and `xauth`. Run `xvfb-run -a /usr/bin/python3 gui-smoke-test.py` to test a real conversion on an isolated display.
+The optional GUI test requires GTK dependencies, `desktop-file-utils`, `dbus-daemon`, `xvfb` and `xauth`. Run `xvfb-run -a /usr/bin/python3 gui-smoke-test.py` to test a real conversion on an isolated display.
 
 For bug reports, include your distribution, Resolve edition and version, FFmpeg version, selected codec, camera mode if relevant, and terminal errors. Remove private paths and identifying metadata before sharing logs.
 

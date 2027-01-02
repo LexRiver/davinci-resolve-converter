@@ -17,10 +17,33 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+progress_lines=false
+if [[ ${1:-} == --progress-lines ]]; then progress_lines=true; shift; fi
 if [[ ${1:-} == -- ]]; then shift; fi
 
+encode() {
+    if [[ $progress_lines == false ]]; then
+        ffmpeg "$@"
+        return
+    fi
+    local duration
+    duration=$(stream_duration "$input" v:0) || return 1
+    printf '# Exporting H.264/AAC\n0\n'
+    ffmpeg -progress pipe:1 "$@" | awk -F= -v duration="$duration" '
+        $1 == "out_time_us" && duration > 0 && $2 ~ /^[0-9]+$/ {
+            percent = int(95 * $2 / (duration * 1000000))
+            print (percent > 95 ? 95 : percent); fflush()
+        }'
+}
+
 notify() {
-    if command -v notify-send >/dev/null 2>&1; then
+    if [[ $progress_lines == true ]]; then
+        case $1 in
+            'Conversion skipped') printf '# Export — Skipped: MP4 already exists\n' ;;
+            'MP4 Verified') printf '100\n' ;;
+            *) printf '%s: %s\n' "$1" "$2" >&2 ;;
+        esac
+    elif command -v notify-send >/dev/null 2>&1; then
         notify-send "$1" "$2" || true
     fi
 }
@@ -112,7 +135,7 @@ for input in "$@"; do
 
     notify "FFmpeg Export" "Converting $(basename "$input") to MP4..."
 
-    if ! ffmpeg -nostdin -hide_banner -loglevel error -xerror -n \
+    if ! encode -nostdin -hide_banner -loglevel error -xerror -n \
         -i "$input" \
         -map 0:v:0 \
         -map '0:a?' \
@@ -129,6 +152,7 @@ for input in "$@"; do
         continue
     fi
 
+    if [[ $progress_lines == true ]]; then printf '# Verifying MP4\n95\n'; fi
     if [[ ! -s "$temporary" ]] || ! verify_export "$input" "$temporary"; then
         notify "Verification failed" "$(basename "$input") — original preserved"
         cleanup
@@ -137,7 +161,7 @@ for input in "$@"; do
         continue
     fi
 
-    if ! mv -n -- "$temporary" "$output" || [[ -e "$temporary" ]]; then
+    if ! mv -nT -- "$temporary" "$output" || [[ -e "$temporary" ]]; then
         notify "Save failed" "Could not finalize $(basename "$output")"
         cleanup
         tmpdir=""

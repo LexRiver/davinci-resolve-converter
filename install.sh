@@ -86,6 +86,7 @@ if [[ $nautilus == true ]]; then
 fi
 for file in "${files[@]}"; do
     [[ -f "$file" && ! -L "$file" ]] || continue
+    if [[ $nautilus == false && ${file##*/} == resolve-menu ]]; then continue; fi
     if [[ $gui == false && ${file##*/} == resolve-convert-gui ]]; then continue; fi
     if [[ $with_jpeg == false ]]; then
         case ${file##*/} in
@@ -106,11 +107,11 @@ if [[ $nautilus == true ]]; then
             printf 'Install %s\n' "$target"
             if [[ $dry_run == false ]]; then
                 tmp=$(mktemp)
-                sed 's|resolve-convert" |resolve-convert" --edition free |' "$file" > "$tmp"
+                sed 's|resolve-menu" |resolve-menu" --edition free |' "$file" > "$tmp"
                 install -DT -m 755 -- "$tmp" "$target"
                 rm -- "$tmp"
             fi
-        elif [[ -f $target && ! -L $target ]] && grep -q 'resolve-convert" --edition free ' "$target"; then
+        elif [[ -f $target && ! -L $target ]] && grep -Eq 'resolve-(convert|menu)" --edition free ' "$target"; then
             printf 'Archive %s in %s/retired\n' "$target" "$data"
             if [[ $dry_run == false ]]; then
                 mkdir -p -- "$data/retired"

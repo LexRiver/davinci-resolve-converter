@@ -1,2 +1,2 @@
 #!/usr/bin/env bash
-exec "$HOME/.local/bin/resolve-convert" --progress --master-proxy -- "$@"
+exec "$HOME/.local/bin/resolve-menu" master-proxy -- "$@"
